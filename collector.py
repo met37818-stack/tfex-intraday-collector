@@ -66,7 +66,7 @@ from tfex_common.calendar import (  # noqa: E402
 )
 # Telegram dispatch is shared too. BANGKOK_TZ stays local: it is a pytz zone used
 # with .localize() in 20+ places, which the package's fixed-offset tzinfo lacks.
-from tfex_common.lifecycle import Lifecycle  # noqa: E402
+from tfex_common import lifecycle  # noqa: E402
 from tfex_common.report import Report, bullet  # noqa: E402
 from tfex_common.telegram import send_alert  # noqa: E402
 from tfex_common.turso import execute_pipeline  # noqa: E402
@@ -961,12 +961,9 @@ def build_checkpoint_message(
     cdc_stats: Optional[Dict[str, int]] = None
 ) -> str:
     """
-    Scheduled status report — compact layout (style A).
-
-    One line per fact instead of four headings and a divider per fact. The
-    measured / inferred / not-ready split is still explicit (leading 📏 / 🧠 / ⏳),
-    and a number this run could not read goes to "ยังไม่พร้อม" instead of being
-    printed as N/A or 0.
+    Scheduled Intraday status report in plain, readable Thai.
+    Keeps honesty guards (stale bars, missing prices, zero futures, errors)
+    without developer/CDC jargon.
     """
     topic_map = {
         "MORNING_OPEN": "เปิดเช้า",
@@ -980,118 +977,91 @@ def build_checkpoint_message(
 
     spot_count = stats.get("spot_count", 0)
     spot_last = stats.get("spot_last")
-    spot_vol = stats.get("spot_vol", 0.0)
     fut_count = stats.get("fut_count", 0)
     fut_sym = stats.get("fut_symbol", "S50")
     fut_last = stats.get("fut_last")
     fut_oi = stats.get("fut_oi", 0.0)
     opt_count = stats.get("opt_count", 0)
-    opt_syms = stats.get("opt_syms", 0)
     morning_bars = stats.get("morning_bars", 0)
     afternoon_bars = stats.get("afternoon_bars", 0)
     min_ts = stats.get("min_ts", "-")
     max_ts = stats.get("max_ts", "-")
     db_size = stats.get("db_size_str", "-")
-    db_pages = stats.get("db_pages", 0)
     error_count = stats.get("error_count", 0)
 
-    subtitle = f"{now_bkk.strftime('%H:%M')} · trade_date {trade_date}"
-    if is_manual:
-        subtitle += " · manual"
-    rep = Report(
-        title=f"📊 Intraday {_short_thai_date(trade_date)} · {topic_desc}",
-        subtitle=subtitle,
-        icon="",
-        measured_heading=None,
-        plan_heading=None,
-        show_divider=False,
-    )
+    manual_tag = " · manual" if is_manual else ""
+    lines = [
+        f"📡 <b>[Intraday] {topic_desc} · {_short_thai_date(trade_date)} ({now_bkk.strftime('%H:%M')} น.{manual_tag})</b>"
+    ]
 
-    # ---- วัดได้
+    # ---- สถานะหลัก (อ่านปุ๊บรู้เลยว่าปกติหรือมีปัญหา)
+    age = _bar_age_minutes(max_ts, now_bkk)
+    issues = []
+    if spot_count > 0 and fut_count == 0:
+        issues.append("Futures ยังไม่เข้า (0 แถว)")
+    if error_count:
+        issues.append(f"พบ error {error_count} ครั้ง")
+
+    if checkpoint == "MIDDAY_CLOSE":
+        m_pct = (morning_bars / 165.0) * 100.0 if morning_bars else 0.0
+        if issues:
+            status_line = f"🔴 ผิดปกติ: {' · '.join(issues)}"
+        elif m_pct >= 99.0:
+            status_line = "🟢 เก็บข้อมูลรอบเช้าครบถ้วน"
+        else:
+            status_line = f"🟡 เก็บข้อมูลรอบเช้าได้บางส่วน ({morning_bars}/165 นาที)"
+    elif checkpoint == "EVENING_CLOSE":
+        pct = (spot_count / 355.0) * 100.0 if spot_count else 0.0
+        if issues:
+            status_line = f"🔴 ผิดปกติ: {' · '.join(issues)}"
+        elif pct >= 99.0:
+            status_line = "🟢 เก็บข้อมูลครบทั้งวัน"
+        elif pct >= 90.0:
+            status_line = f"🟡 เก็บข้อมูลได้บางส่วน ({spot_count}/355 นาที)"
+        else:
+            status_line = f"🚨 เก็บข้อมูลไม่ครบ ({spot_count}/355 นาที)"
+    else:
+        if issues:
+            status_line = f"🔴 ผิดปกติ: {' · '.join(issues)}"
+        elif age is None:
+            status_line = "⚪ ยังไม่มีข้อมูลบาร์"
+        elif age <= 5.0:
+            status_line = "🟢 เก็บข้อมูลปกติ"
+        else:
+            status_line = f"🟡 บาร์ล่าสุดค้างมา {age:.0f} นาที (อาจไม่มี tick เข้า)"
+
+    lines.append(f"สถานะ: <b>{status_line}</b>")
+    lines.append("")
+
+    # ---- ราคาตลาดล่าสุด
+    spot_txt = f"<code>{float(spot_last):.2f}</code>" if spot_last is not None else "<i>ยังไม่พร้อม</i>"
+    if fut_last is not None:
+        oi_txt = f" (OI {float(fut_oi):,.0f})" if fut_oi else ""
+        fut_txt = f"<code>{float(fut_last):.2f}</code>{oi_txt}"
+    else:
+        fut_txt = "<i>ยังไม่พร้อม</i>"
+    lines.append(f"• <b>SET50:</b> {spot_txt} | <b>{fut_sym}:</b> {fut_txt}")
+
+    # ---- ความครบถ้วนของเวลา
     span = f"{_hhmm(min_ts)}–{_hhmm(max_ts)}"
     if is_close_report:
         close_pct = (spot_count / 355.0) * 100.0 if spot_count else 0.0
-        bars_line = f"📏 Bars <b>{spot_count}</b> / 355 ({close_pct:.1f}%) · {span}"
-    else:
-        bars_line = f"📏 Bars <b>{spot_count}</b> · {span}"
-    if checkpoint == "MIDDAY_CLOSE" or is_close_report:
-        m_pct = (morning_bars / 165.0) * 100.0 if morning_bars else 0.0
-        bars_line += f" · เช้า {morning_bars}/165 ({m_pct:.0f}%)"
-    if checkpoint == "AFTERNOON_OPEN" or is_close_report:
-        bars_line += f" · บ่าย {afternoon_bars}"
-    rep.add_measured(bars_line)
-
-    price_bits = []
-    if spot_last is not None:
-        price_bits.append(f"SET50 <b>{float(spot_last):.2f}</b> (Vol {float(spot_vol or 0):,.0f})")
-    else:
-        rep.add_pending("ราคา SET50 Spot")
-    if fut_last is not None:
-        price_bits.append(f"{fut_sym} <b>{float(fut_last):.2f}</b> (OI {float(fut_oi or 0):,.0f})")
-    else:
-        rep.add_pending(f"ราคา {fut_sym}")
-    if price_bits:
-        rep.add_measured("📏 " + " · ".join(price_bits))
-
-    db_bits = f"Snapshot Spot/Fut/Opt {spot_count}/{fut_count}/{opt_count} ({opt_syms} opt contracts)"
-    if db_size and str(db_size).strip() != "-":
-        db_bits += f" · DB {db_size}"
-    else:
-        rep.add_pending("ขนาดฐานข้อมูล")
-    if error_count:
-        db_bits += f" · ⚠️ error {error_count}"
-    rep.add_measured("📏 " + db_bits)
-
-    if cdc_stats:
-        rcv = cdc_stats.get("received", 0)
-        chg = cdc_stats.get("changed", 0)
-        ded = cdc_stats.get("deduped", 0)
-        fls = cdc_stats.get("flushes", 0)
-        rows_w = cdc_stats.get("rows_written", 0)
-        ded_pct = (ded / rcv * 100.0) if rcv > 0 else 0.0
-        rep.add_measured(
-            f"📏 CDC Stream Stats: <code>{rcv:,}</code> ticks → <code>{chg:,}</code> changed · "
-            f"filter <code>{ded:,}</code> ({ded_pct:.1f}% reduction) · "
-            f"{fls:,} flush / {rows_w:,} rows"
-        )
-    else:
-        rep.add_pending("CDC Stream Stats (ยังไม่เริ่ม stream)")
-
-    # ---- อนุมาน: สถานะเซสชัน + คำตัดสินความครบถ้วน
-    age = _bar_age_minutes(max_ts, now_bkk)
-    if is_close_report:
-        rep.add_inferred(bullet("🔒 ตลาดปิดภาคแล้ว — ตัวเลขข้างบนคือภาพสุดท้ายของรอบ"))
-    elif age is None:
-        rep.add_inferred(bullet("⚪ ไม่มีข้อมูลบาร์ให้ประเมินสถานะเซสชัน"))
-    elif age <= 5.0:
-        rep.add_inferred(bullet(f"🟢 มีบาร์ใหม่ภายใน 5 นาที (ล่าสุด {age:.0f} นาทีก่อน) — session ทำงานปกติ"))
-    else:
-        rep.add_inferred(bullet(f"🟡 บาร์ล่าสุดเก่า {age:.0f} นาที — อาจไม่มี tick เข้ามา ควรตรวจดูก่อนเชื่อว่าปกติ"))
-
-    if checkpoint == "MIDDAY_CLOSE":
-        pct = (morning_bars / 165.0) * 100.0 if morning_bars else 0.0
-        verdict = "🟢 Complete" if pct >= 99.0 else f"🟡 Partial ({morning_bars}/165 bars)"
-        rep.add_inferred(bullet(f"<b>Health Check:</b> {verdict} <i>(เกณฑ์ 99% เป็นดุลยพินิจ)</i>"))
-    elif is_close_report:
-        pct = (spot_count / 355.0) * 100.0 if spot_count else 0.0
-        if pct >= 99.0:
-            verdict = "🟢 Complete (≥99%)"
-        elif pct >= 90.0:
-            verdict = f"🟡 Partial ({spot_count}/355 bars)"
+        bars_txt = f"<b>{spot_count}</b>/355 นาที ({close_pct:.1f}%) · {span}"
+        if checkpoint == "MIDDAY_CLOSE":
+            m_pct = (morning_bars / 165.0) * 100.0 if morning_bars else 0.0
+            bars_txt += f" (เช้า {morning_bars}/165 · {m_pct:.0f}%)"
         else:
-            verdict = f"🚨 Incomplete ({spot_count}/355 bars)"
-        rep.add_inferred(bullet(f"<b>Integrity Verdict:</b> {verdict} <i>(เกณฑ์ 99%/90% เป็นดุลยพินิจ)</i>"))
+            bars_txt += f" (เช้า {morning_bars} · บ่าย {afternoon_bars})"
+    else:
+        bars_txt = f"<b>{spot_count}</b> นาที · {span}"
+    lines.append(f"• <b>ความครบถ้วน:</b> เก็บได้ {bars_txt}")
 
-    # ---- เงื่อนไขที่ทำให้ตัวเลขนี้ใช้ไม่ได้
-    watch_bits = []
-    if not is_close_report:
-        watch_bits.append("bars ไม่ขยับเกิน 5 นาทีในเวลาเทรด → ตรวจ CDC websocket / Settrade session")
-    if error_count:
-        watch_bits.append(f"error {error_count} ซ้ำ 2 รอบติด → ตรวจ API key/session")
-    watch_bits.append("options contracts หลุดจากที่เคยเห็น → ตรวจ resolve front series")
-    rep.add_watch(" · ".join(watch_bits))
+    # ---- จำนวนข้อมูล & พื้นที่ DB
+    lines.append(f"• <b>ข้อมูลที่บันทึก:</b> Spot {spot_count:,} · Futures {fut_count:,} · Options {opt_count:,} แถว")
+    db_txt = db_size if (db_size and str(db_size).strip() != "-") else "<i>ยังไม่ทราบ</i>"
+    lines.append(f"• <b>ฐานข้อมูล:</b> {db_txt}")
 
-    return rep.build_telegram()
+    return "\n".join(lines)
 
 
 def send_telegram_message(bot_token: str, chat_id: str, message: str) -> bool:
@@ -2521,14 +2491,9 @@ def main() -> None:
         "force": args.force,
         "sandbox": is_sandbox,
     }
-    with Lifecycle(
-        "tfex-intraday-collector",
-        life_mode,
-        life_detail,
-        enabled=bool(telegram_bot_token and telegram_chat_id),
-        bot_token=telegram_bot_token,
-        chat_id=telegram_chat_id,
-    ) as life:
+    tg_enabled = bool(telegram_bot_token and telegram_chat_id)
+    started_at = pytime.time()
+    try:
         if args.once:
             run_single_snapshot(
                 settrade_mgr=settrade_mgr,
@@ -2540,7 +2505,6 @@ def main() -> None:
                 max_rps=args.max_rps,
                 force=args.force
             )
-            life.finished({"โหมด": "single snapshot"})
         else:
             run_session_worker(
                 settrade_mgr=settrade_mgr,
@@ -2552,7 +2516,32 @@ def main() -> None:
                 max_rps=args.max_rps,
                 force=args.force
             )
-            life.finished({"โหมด": "session loop ended"})
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 0
+        if code and tg_enabled:
+            lifecycle.run_failed(
+                "tfex-intraday-collector",
+                f"จบด้วย exit code {code}",
+                stage="controlled abort",
+                duration_s=pytime.time() - started_at,
+                exit_code=code,
+                mode=life_mode,
+                bot_token=telegram_bot_token,
+                chat_id=telegram_chat_id,
+            )
+        raise
+    except Exception as exc:
+        if tg_enabled:
+            lifecycle.run_failed(
+                "tfex-intraday-collector",
+                exc,
+                stage="unhandled exception",
+                duration_s=pytime.time() - started_at,
+                mode=life_mode,
+                bot_token=telegram_bot_token,
+                chat_id=telegram_chat_id,
+            )
+        raise
 
 
 if __name__ == "__main__":

@@ -204,11 +204,9 @@ class TestCDCCollector(unittest.TestCase):
             is_manual=False,
             cdc_stats=cdc_stats
         )
-        self.assertIn("CDC Stream Stats:", msg)
-        self.assertIn("50,000", msg)
-        self.assertIn("12,000", msg)
-        self.assertIn("38,000", msg)
-        self.assertIn("76.0% reduction", msg)
+        self.assertIn("[Intraday] พักเที่ยง", msg)
+        self.assertIn("Spot 150 · Futures 150 · Options 3,000", msg)
+        self.assertNotIn("CDC Stream Stats", msg)
 
     def test_clear_session_cache(self):
         mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
@@ -264,25 +262,25 @@ class TestCDCCollector(unittest.TestCase):
             "error_count": 0
         }
 
-        # 1. 100% (165/165 bars) -> 🟢 Complete
+        # 1. 100% (165/165 bars) -> 🟢 เก็บข้อมูลรอบเช้าครบถ้วน
         stats_100 = dict(base_stats, morning_bars=165)
         msg_100 = build_checkpoint_message("MIDDAY_CLOSE", "2026-11-20", now_bkk, stats_100)
-        self.assertIn("Health Check:</b> 🟢 Complete", msg_100)
+        self.assertIn("🟢 เก็บข้อมูลรอบเช้าครบถ้วน", msg_100)
 
-        # 2. 99.4% (164/165 bars) -> 🟢 Complete (>= 99%)
+        # 2. 99.4% (164/165 bars) -> 🟢 เก็บข้อมูลรอบเช้าครบถ้วน (>= 99%)
         stats_99 = dict(base_stats, morning_bars=164)
         msg_99 = build_checkpoint_message("MIDDAY_CLOSE", "2026-11-20", now_bkk, stats_99)
-        self.assertIn("Health Check:</b> 🟢 Complete", msg_99)
+        self.assertIn("🟢 เก็บข้อมูลรอบเช้าครบถ้วน", msg_99)
 
-        # 3. 98.8% (163/165 bars) -> 🟡 Partial (163/165 bars) (< 99%)
+        # 3. 98.8% (163/165 bars) -> 🟡 เก็บข้อมูลรอบเช้าได้บางส่วน (163/165 นาที)
         stats_98 = dict(base_stats, morning_bars=163)
         msg_98 = build_checkpoint_message("MIDDAY_CLOSE", "2026-11-20", now_bkk, stats_98)
-        self.assertIn("Health Check:</b> 🟡 Partial (163/165 bars)", msg_98)
+        self.assertIn("🟡 เก็บข้อมูลรอบเช้าได้บางส่วน (163/165 นาที)", msg_98)
 
-        # 4. 90.9% (150/165 bars) -> 🟡 Partial (150/165 bars)
+        # 4. 90.9% (150/165 bars) -> 🟡 เก็บข้อมูลรอบเช้าได้บางส่วน (150/165 นาที)
         stats_90 = dict(base_stats, morning_bars=150)
         msg_90 = build_checkpoint_message("MIDDAY_CLOSE", "2026-11-20", now_bkk, stats_90)
-        self.assertIn("Health Check:</b> 🟡 Partial (150/165 bars)", msg_90)
+        self.assertIn("🟡 เก็บข้อมูลรอบเช้าได้บางส่วน (150/165 นาที)", msg_90)
 
     def test_on_bid_offer_preserves_last_and_volume(self):
         mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
@@ -406,26 +404,26 @@ class TestCDCCollector(unittest.TestCase):
             "error_count": 0
         }
 
-        # 1. 355/355 bars (100%) -> 🟢 Complete (>= 99%)
+        # 1. 355/355 bars (100%) -> 🟢 เก็บข้อมูลครบทั้งวัน
         stats_355 = dict(base_stats, spot_count=355)
         msg_355 = build_checkpoint_message("EVENING_CLOSE", "2026-11-20", now_bkk, stats_355)
-        self.assertIn("Integrity Verdict:</b> 🟢 Complete (≥99%)", msg_355)
-        self.assertIn("<b>355</b> / 355 (100.0%)", msg_355)
+        self.assertIn("🟢 เก็บข้อมูลครบทั้งวัน", msg_355)
+        self.assertIn("<b>355</b>/355 นาที (100.0%)", msg_355)
 
-        # 2. 352/355 bars (99.2%) -> 🟢 Complete (>= 99%)
+        # 2. 352/355 bars (99.2%) -> 🟢 เก็บข้อมูลครบทั้งวัน
         stats_352 = dict(base_stats, spot_count=352)
         msg_352 = build_checkpoint_message("EVENING_CLOSE", "2026-11-20", now_bkk, stats_352)
-        self.assertIn("Integrity Verdict:</b> 🟢 Complete (≥99%)", msg_352)
+        self.assertIn("🟢 เก็บข้อมูลครบทั้งวัน", msg_352)
 
-        # 3. 320/355 bars (90.1%) -> 🟡 Partial (320/355 bars)
+        # 3. 320/355 bars (90.1%) -> 🟡 เก็บข้อมูลได้บางส่วน (320/355 นาที)
         stats_320 = dict(base_stats, spot_count=320)
         msg_320 = build_checkpoint_message("EVENING_CLOSE", "2026-11-20", now_bkk, stats_320)
-        self.assertIn("Integrity Verdict:</b> 🟡 Partial (320/355 bars)", msg_320)
+        self.assertIn("🟡 เก็บข้อมูลได้บางส่วน (320/355 นาที)", msg_320)
 
-        # 4. 300/355 bars (84.5%) -> 🚨 Incomplete (300/355 bars)
+        # 4. 300/355 bars (84.5%) -> 🚨 เก็บข้อมูลไม่ครบ (300/355 นาที)
         stats_300 = dict(base_stats, spot_count=300)
         msg_300 = build_checkpoint_message("EVENING_CLOSE", "2026-11-20", now_bkk, stats_300)
-        self.assertIn("Integrity Verdict:</b> 🚨 Incomplete (300/355 bars)", msg_300)
+        self.assertIn("🚨 เก็บข้อมูลไม่ครบ (300/355 นาที)", msg_300)
 
     def test_get_penultimate_business_day_with_holidays(self):
         # In Dec 2026: Dec 31 is holiday. Business days end on Dec 30 (last) and Dec 29 (penultimate).
@@ -712,46 +710,42 @@ class TestCheckpointMessageHonesty(unittest.TestCase):
 
     def test_fresh_bars_report_a_healthy_session(self):
         msg = self._msg()
-        self.assertIn("มีบาร์ใหม่ภายใน 5 นาที", msg)
+        self.assertIn("🟢 เก็บข้อมูลปกติ", msg)
 
     def test_stale_bars_are_not_reported_as_active(self):
         msg = self._msg(stats=self._stats(max_ts="09:55:00"))
-        self.assertIn("บาร์ล่าสุดเก่า 35 นาที", msg)
-        self.assertNotIn("session ทำงานปกติ", msg)
+        self.assertIn("บาร์ล่าสุดค้างมา 35 นาที", msg)
+        self.assertNotIn("เก็บข้อมูลปกติ", msg)
         self.assertNotIn("Session Active", msg)
 
     def test_missing_price_is_pending_not_na(self):
         msg = self._msg(stats=self._stats(spot_last=None))
-        self.assertIn("ราคา SET50 Spot", msg)
+        self.assertIn("ยังไม่พร้อม", msg)
         self.assertNotIn(">N/A<", msg)
 
     def test_missing_storage_is_pending(self):
         msg = self._msg(stats=self._stats(db_size_str="-"))
-        self.assertIn("ขนาดฐานข้อมูล", msg)
+        self.assertIn("ยังไม่ทราบ", msg)
 
-    def test_no_cdc_stats_yet_is_declared(self):
-        msg = self._msg()
-        self.assertIn("CDC Stream Stats (ยังไม่เริ่ม stream)", msg)
-
-    def test_sections_always_render(self):
-        msg = self._msg()
-        for icon in ("📏", "🧠", "⏳", "🔁"):
-            self.assertIn(icon, msg)
+    def test_zero_futures_is_flagged_as_abnormal(self):
+        msg = self._msg(stats=self._stats(fut_count=0))
+        self.assertIn("🔴 ผิดปกติ", msg)
+        self.assertIn("Futures ยังไม่เข้า", msg)
 
     def test_close_report_keeps_the_daily_ratio_line(self):
         msg = self._msg(stats=self._stats(spot_count=355, morning_bars=165,
                                           afternoon_bars=190, min_ts="09:45:00",
                                           max_ts="16:55:00"), checkpoint="EVENING_CLOSE")
-        self.assertIn("/ 355 (100.0%)", msg)
-        self.assertIn("Integrity Verdict", msg)
+        self.assertIn("/355 นาที (100.0%)", msg)
+        self.assertIn("🟢 เก็บข้อมูลครบทั้งวัน", msg)
 
     def test_message_stays_compact(self):
-        """Regression guard: the previous layout ran ~1,150 characters with headings."""
+        """Regression guard: keep the plain-Thai message compact."""
         close = self._msg(stats=self._stats(spot_count=355, morning_bars=165,
                                             afternoon_bars=190, min_ts="09:45:00",
                                             max_ts="16:55:00"), checkpoint="EVENING_CLOSE")
-        self.assertLessEqual(len(close), 780)
-        self.assertLessEqual(len(self._msg()), 780)
+        self.assertLessEqual(len(close), 600)
+        self.assertLessEqual(len(self._msg()), 600)
 
     def test_span_shows_only_the_clock(self):
         msg = self._msg(stats=self._stats(spot_count=355, morning_bars=165,

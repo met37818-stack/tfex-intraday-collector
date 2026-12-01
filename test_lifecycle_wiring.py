@@ -67,31 +67,27 @@ class TestMainLifecycle(unittest.TestCase):
             with mock.patch.object(collector, "run_session_worker", return_value=None):
                 return collector.main()
 
-    def test_session_clean_run_sends_start_and_finish(self):
+    def test_session_clean_run_sends_nothing(self):
         self._run_main(["--session"])
-        self.assertEqual(self.cap.kinds(), ["started", "finished"])
-        self.assertIn("tfex-intraday-collector", self.cap.calls[0])
-        self.assertIn("session", self.cap.calls[0])
-        self.assertIn("session loop ended", self.cap.calls[1])
+        self.assertEqual(self.cap.kinds(), [])
 
     def test_market_inactive_exit_three_is_reported_as_failure(self):
         with self.assertRaises(SystemExit):
             self._run_main(["--session"], worker_side_effect=SystemExit(3))
-        self.assertEqual(self.cap.kinds(), ["started", "failed"])
-        self.assertIn("exit 3", self.cap.calls[1])
+        self.assertEqual(self.cap.kinds(), ["failed"])
+        self.assertIn("exit 3", self.cap.calls[0])
 
     def test_unhandled_exception_is_reported_and_propagates(self):
         with self.assertRaises(ConnectionError):
             self._run_main(["--session"], worker_side_effect=ConnectionError("sdk dropped"))
-        self.assertEqual(self.cap.kinds(), ["started", "failed"])
-        self.assertIn("ConnectionError", self.cap.calls[1])
+        self.assertEqual(self.cap.kinds(), ["failed"])
+        self.assertIn("ConnectionError", self.cap.calls[0])
 
-    def test_once_mode_finishes_with_its_own_label(self):
+    def test_once_mode_clean_run_sends_nothing(self):
         with mock.patch.object(sys, "argv", ["collector.py", "--once"]):
             with mock.patch.object(collector, "run_single_snapshot", return_value=None):
                 collector.main()
-        self.assertEqual(self.cap.kinds(), ["started", "finished"])
-        self.assertIn("single snapshot", self.cap.calls[1])
+        self.assertEqual(self.cap.kinds(), [])
 
     def test_missing_telegram_credentials_sends_nothing(self):
         env = {k: v for k, v in ENV.items() if not k.startswith("TELEGRAM")}
