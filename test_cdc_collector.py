@@ -760,3 +760,66 @@ class TestCheckpointMessageHonesty(unittest.TestCase):
                         checkpoint="EVENING_CLOSE")
         self.assertIn("09:45–16:55", msg)
         self.assertNotIn("2026-11-20 09:45", msg)
+
+
+class TestPartialStateAndWatchdogReset(unittest.TestCase):
+    def _make_mgr(self):
+        return SettradeClientManager(
+            app_id="test",
+            app_secret="test",
+            broker_id="test",
+            app_code="ALGO",
+            is_sandbox=True,
+        )
+
+    @patch("collector.save_cdc_batch_to_turso")
+    def test_flush_coalesced_buffer_handles_missing_bid_keys(self, mock_save):
+        mgr = self._make_mgr()
+        mgr.coalesced_buffer["S50Z26"] = {
+            "symbol": "S50Z26",
+            "captured_at_bkk": "2026-11-30 09:45:00",
+            "last": 985.5,
+        }
+        mgr.coalesced_buffer["S50Z26C950"] = {
+            "symbol": "S50Z26C950",
+            "captured_at_bkk": "2026-11-30 09:45:00",
+            "last": 40.0,
+        }
+
+        flushed = mgr.flush_coalesced_buffer("https://db.turso.io/v2/pipeline", "tok")
+        self.assertEqual(flushed, 2)
+        mock_save.assert_called_once()
+        _, _, fut_rows, opt_rows = mock_save.call_args[0]
+        self.assertEqual(len(fut_rows), 1)
+        self.assertIsNone(fut_rows[0]["bid"])
+        self.assertEqual(fut_rows[0]["last"], 985.5)
+        self.assertEqual(len(opt_rows), 1)
+        self.assertIsNone(opt_rows[0]["bid"])
+
+    @patch("collector.save_cdc_batch_to_turso")
+    def test_capture_baseline_snapshot_handles_missing_bid_keys(self, mock_save):
+        mgr = self._make_mgr()
+        mgr.latest_market_state["S50Z26"] = {
+            "symbol": "S50Z26",
+            "captured_at_bkk": "2026-11-30 09:45:00",
+            "last": 985.5,
+        }
+        fut_cnt, opt_cnt = mgr.capture_baseline_snapshot(
+            "https://db.turso.io/v2/pipeline", "tok", "09:45_MORNING_OPEN"
+        )
+        self.assertEqual(fut_cnt, 1)
+        self.assertEqual(opt_cnt, 0)
+        mock_save.assert_called_once()
+
+    def test_reset_watchdog_timer_clears_premarket_silence(self):
+        mgr = self._make_mgr()
+        mgr.last_tick_time = 0.0
+        healthy_before, elapsed_before = mgr.check_watchdog_health()
+        self.assertFalse(healthy_before)
+        self.assertGreater(elapsed_before, 30.0)
+
+        mgr.reset_watchdog_timer()
+        healthy_after, elapsed_after = mgr.check_watchdog_health()
+        self.assertTrue(healthy_after)
+        self.assertLess(elapsed_after, 5.0)
+

@@ -1441,12 +1441,12 @@ class SettradeClientManager:
                         "series": ser,
                         "strike": float(k_str),
                         "option_type": o_type,
-                        "bid": it["bid"],
-                        "ask": it["ask"],
-                        "bid_vol": it["bid_vol"],
-                        "ask_vol": it["ask_vol"],
-                        "last": it["last"],
-                        "volume": it["volume"],
+                        "bid": it.get("bid"),
+                        "ask": it.get("ask"),
+                        "bid_vol": it.get("bid_vol", 0.0),
+                        "ask_vol": it.get("ask_vol", 0.0),
+                        "last": it.get("last"),
+                        "volume": it.get("volume", 0.0),
                         "open_interest": it.get("open_interest")
                     })
                 else:
@@ -1456,24 +1456,24 @@ class SettradeClientManager:
                         "series": sym[3:6],
                         "strike": 0.0,
                         "option_type": "C",
-                        "bid": it["bid"],
-                        "ask": it["ask"],
-                        "bid_vol": it["bid_vol"],
-                        "ask_vol": it["ask_vol"],
-                        "last": it["last"],
-                        "volume": it["volume"],
+                        "bid": it.get("bid"),
+                        "ask": it.get("ask"),
+                        "bid_vol": it.get("bid_vol", 0.0),
+                        "ask_vol": it.get("ask_vol", 0.0),
+                        "last": it.get("last"),
+                        "volume": it.get("volume", 0.0),
                         "open_interest": it.get("open_interest")
                     })
             else:
                 futures_rows.append({
                     "captured_at_bkk": it["captured_at_bkk"],
                     "symbol": sym,
-                    "bid": it["bid"],
-                    "ask": it["ask"],
-                    "bid_vol": it["bid_vol"],
-                    "ask_vol": it["ask_vol"],
-                    "last": it["last"],
-                    "volume": it["volume"],
+                    "bid": it.get("bid"),
+                    "ask": it.get("ask"),
+                    "bid_vol": it.get("bid_vol", 0.0),
+                    "ask_vol": it.get("ask_vol", 0.0),
+                    "last": it.get("last"),
+                    "volume": it.get("volume", 0.0),
                     "open_interest": it.get("open_interest")
                 })
 
@@ -1519,8 +1519,8 @@ class SettradeClientManager:
                         "series": ser,
                         "strike": float(k_str),
                         "option_type": o_type,
-                        "bid": row["bid"],
-                        "ask": row["ask"],
+                        "bid": row.get("bid"),
+                        "ask": row.get("ask"),
                         "bid_vol": row.get("bid_vol", 0.0),
                         "ask_vol": row.get("ask_vol", 0.0),
                         "last": row.get("last"),
@@ -1531,8 +1531,8 @@ class SettradeClientManager:
                 futures_rows.append({
                     "captured_at_bkk": ts_str,
                     "symbol": sym,
-                    "bid": row["bid"],
-                    "ask": row["ask"],
+                    "bid": row.get("bid"),
+                    "ask": row.get("ask"),
                     "bid_vol": row.get("bid_vol", 0.0),
                     "ask_vol": row.get("ask_vol", 0.0),
                     "last": row.get("last"),
@@ -1551,6 +1551,11 @@ class SettradeClientManager:
             f"{len(futures_rows)} futures, {len(options_rows)} options written to Turso."
         )
         return len(futures_rows), len(options_rows)
+
+    def reset_watchdog_timer(self) -> None:
+        """Resets last_tick_time to now (e.g. at market open or after reconnect)."""
+        with self._cache_lock:
+            self.last_tick_time = pytime.time()
 
     def check_watchdog_health(self) -> Tuple[bool, float]:
         """Checks if WebSocket ticks are flowing. Returns (is_healthy, elapsed_seconds)."""
@@ -2021,6 +2026,7 @@ def run_session_worker(
                             settrade_mgr.stop_all_realtime()
                             settrade_mgr.ensure_authenticated()
                             settrade_mgr.subscribe_symbols(all_symbols)
+                            settrade_mgr.reset_watchdog_timer()
                             logger.info("[WATCHDOG] Realtime Pool auto-reconnect complete.")
                         except Exception as recon_err:
                             logger.error(f"[WATCHDOG] Reconnect error: {recon_err}")
@@ -2047,6 +2053,9 @@ def run_session_worker(
         )
         wait_for_market_open(market_open_time, session_name)
         # Note: Do NOT clear_session_cache() here so pre-warmed state is preserved for baseline!
+
+    # Reset watchdog timer at market open so pre-market silence does not trigger false reconnect
+    settrade_mgr.reset_watchdog_timer()
 
     # Re-check Concurrency Guard after market open standby
     now_bkk = datetime.now(BANGKOK_TZ)
@@ -2109,16 +2118,27 @@ def run_session_worker(
                     fut_fields = extract_derivatives_data(fut_quote)
                     if fut_fields.get("last") is not None:
                         with settrade_mgr._cache_lock:
-                            st = settrade_mgr.latest_market_state.get(front_fut_symbol, {
-                                "symbol": front_fut_symbol,
-                                "captured_at_bkk": ts_str,
-                                "updated_at": pytime.time()
-                            })
-                            st["last"] = fut_fields["last"]
-                            if fut_fields.get("volume"):
-                                st["volume"] = fut_fields["volume"]
-                            if fut_fields.get("open_interest"):
-                                st["open_interest"] = fut_fields["open_interest"]
+                            existing = settrade_mgr.latest_market_state.get(front_fut_symbol)
+                            if existing is None:
+                                st = {
+                                    "symbol": front_fut_symbol,
+                                    "captured_at_bkk": ts_str,
+                                    "bid": fut_fields.get("bid"),
+                                    "ask": fut_fields.get("ask"),
+                                    "bid_vol": fut_fields.get("bid_vol", 0.0),
+                                    "ask_vol": fut_fields.get("ask_vol", 0.0),
+                                    "last": fut_fields.get("last"),
+                                    "volume": fut_fields.get("volume", 0.0),
+                                    "open_interest": fut_fields.get("open_interest"),
+                                    "updated_at": pytime.time(),
+                                }
+                            else:
+                                st = existing
+                                st["last"] = fut_fields["last"]
+                                if fut_fields.get("volume"):
+                                    st["volume"] = fut_fields["volume"]
+                                if fut_fields.get("open_interest"):
+                                    st["open_interest"] = fut_fields["open_interest"]
                             settrade_mgr.latest_market_state[front_fut_symbol] = st
 
                             if front_fut_symbol in settrade_mgr.coalesced_buffer:
