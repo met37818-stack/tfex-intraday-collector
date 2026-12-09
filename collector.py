@@ -14,6 +14,7 @@ Supports:
 import os
 import sys
 import re
+import html
 import time as pytime
 import argparse
 import logging
@@ -71,6 +72,7 @@ from tfex_common.report import Report, bullet  # noqa: E402
 from tfex_common.telegram import send_alert  # noqa: E402
 from tfex_common.turso import execute_pipeline  # noqa: E402
 from tfex_common.turso import normalize_url as normalize_turso_pipeline_url  # noqa: E402
+from tfex_common.turso import parse_result as parse_turso_result  # noqa: E402
 from tfex_common.turso import to_arg as to_turso_arg  # noqa: E402
 
 
@@ -290,21 +292,38 @@ def extract_spot_data(raw: Dict[str, Any]) -> Dict[str, Optional[float]]:
     }
 
 
-def extract_derivatives_data(raw: Dict[str, Any]) -> Dict[str, Optional[float]]:
-    bid = raw.get("bid") or raw.get("bid_price1") or raw.get("bidPrice1") or raw.get("best_bid")
-    ask = raw.get("ask") or raw.get("ask_price1") or raw.get("askPrice1") or raw.get("offer") or raw.get("best_ask")
-    last = raw.get("last") or raw.get("last_price") or raw.get("lastPrice")
-    vol = raw.get("total_volume") or raw.get("totalVolume") or raw.get("volume")
-    oi = raw.get("open_interest") or raw.get("openInterest") or raw.get("oi") or raw.get("prior_oi")
+def _first_non_none(d: Dict[str, Any], *keys: str) -> Any:
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    return None
 
-    if bid is None and "bids" in raw and isinstance(raw["bids"], list) and raw["bids"]:
-        bid = raw["bids"][0].get("price")
-    if ask is None and "asks" in raw and isinstance(raw["asks"], list) and raw["asks"]:
-        ask = raw["asks"][0].get("price")
+
+def extract_derivatives_data(raw: Dict[str, Any]) -> Dict[str, Optional[float]]:
+    bid = _first_non_none(raw, "bid", "bid_price1", "bidPrice1", "best_bid")
+    ask = _first_non_none(raw, "ask", "ask_price1", "askPrice1", "offer", "best_ask")
+    bid_vol = _first_non_none(raw, "bid_vol", "bid_volume1", "bidVolume1", "bid_volume")
+    ask_vol = _first_non_none(raw, "ask_vol", "ask_volume1", "askVolume1", "ask_volume")
+    last = _first_non_none(raw, "last", "last_price", "lastPrice")
+    vol = _first_non_none(raw, "total_volume", "totalVolume", "volume")
+    oi = _first_non_none(raw, "open_interest", "openInterest", "oi", "prior_oi")
+
+    if "bids" in raw and isinstance(raw["bids"], list) and raw["bids"]:
+        if bid is None:
+            bid = raw["bids"][0].get("price")
+        if bid_vol is None:
+            bid_vol = raw["bids"][0].get("volume")
+    if "asks" in raw and isinstance(raw["asks"], list) and raw["asks"]:
+        if ask is None:
+            ask = raw["asks"][0].get("price")
+        if ask_vol is None:
+            ask_vol = raw["asks"][0].get("volume")
 
     return {
         "bid": safe_float(bid),
         "ask": safe_float(ask),
+        "bid_vol": safe_float(bid_vol) or 0.0,
+        "ask_vol": safe_float(ask_vol) or 0.0,
         "last": safe_float(last),
         "volume": safe_float(vol) or 0.0,
         "open_interest": safe_float(oi) if oi is not None else None
@@ -369,7 +388,18 @@ CREATE TABLE IF NOT EXISTS intraday_telegram_log (
 );
 """
 
-DDL_STATEMENTS: List[str] = [ddl_spot, ddl_futures, ddl_options, ddl_telegram_log]
+ddl_tick_errors = """
+CREATE TABLE IF NOT EXISTS intraday_tick_errors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_date TEXT NOT NULL,
+    captured_at_bkk TEXT NOT NULL,
+    session_name TEXT,
+    error_type TEXT,
+    error_message TEXT
+);
+"""
+
+DDL_STATEMENTS: List[str] = [ddl_spot, ddl_futures, ddl_options, ddl_telegram_log, ddl_tick_errors]
 
 
 def build_turso_pipeline_payload(
@@ -483,8 +513,11 @@ def ensure_database_schema(pipeline_url: str, auth_token: str) -> None:
         req = {"requests": [{"type": "execute", "stmt": {"sql": sql}}, {"type": "close"}]}
         try:
             query_turso_pipeline(pipeline_url, auth_token, req["requests"])
-        except Exception:
-            pass  # Column already exists or error ignored safely
+        except Exception as e:
+            err_msg = str(e).lower()
+            if "duplicate column" in err_msg or "already exists" in err_msg:
+                continue
+            logger.warning(f"[SCHEMA] Schema migration check failed for '{sql}': {e}")
 
 
 def is_tick_changed(prev: Optional[Dict[str, Any]], curr: Dict[str, Any]) -> bool:
@@ -529,33 +562,10 @@ def save_cdc_batch_to_turso(
 # ==============================================================================
 # 5. Turso Query Engine & Telegram Status Checkpoint Alerts
 # ==============================================================================
-def parse_turso_value(val_dict: Dict[str, Any]) -> Any:
-    if not val_dict or val_dict.get("type") == "null":
-        return None
-    val_type = val_dict.get("type")
-    val = val_dict.get("value")
-    if val_type == "integer":
-        try:
-            return int(val)
-        except (ValueError, TypeError):
-            return 0
-    if val_type == "float":
-        try:
-            return float(val)
-        except (ValueError, TypeError):
-            return 0.0
-    return str(val) if val is not None else None
-
-
-def parse_turso_result_rows(res: Dict[str, Any]) -> List[Dict[str, Any]]:
-    cols = [c["name"] for c in res.get("cols", [])]
-    out: List[Dict[str, Any]] = []
-    for row in res.get("rows", []):
-        row_dict: Dict[str, Any] = {}
-        for col_name, val_cell in zip(cols, row):
-            row_dict[col_name] = parse_turso_value(val_cell)
-        out.append(row_dict)
-    return out
+def _rows_from_result(result_item: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Parse a single `results[]` entry into a list of column-keyed dicts via tfex_common.turso.parse_result."""
+    cols, rows = parse_turso_result(result_item)
+    return [dict(zip(cols, row)) for row in rows]
 
 
 def query_turso_pipeline(pipeline_url: str, auth_token: str, requests_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -563,7 +573,12 @@ def query_turso_pipeline(pipeline_url: str, auth_token: str, requests_list: List
     return execute_pipeline(pipeline_url, auth_token, requests_list=requests_list, timeout=20)
 
 
+_ensured_telegram_log_urls: Set[str] = set()
+
+
 def ensure_telegram_log_table(pipeline_url: str, auth_token: str) -> None:
+    if pipeline_url in _ensured_telegram_log_urls:
+        return
     ddl_tg = """
     CREATE TABLE IF NOT EXISTS intraday_telegram_log (
         trade_date TEXT NOT NULL,
@@ -589,6 +604,7 @@ def ensure_telegram_log_table(pipeline_url: str, auth_token: str) -> None:
     ]
     try:
         query_turso_pipeline(pipeline_url, auth_token, reqs)
+        _ensured_telegram_log_urls.add(pipeline_url)
     except Exception as e:
         logger.warning(f"Could not verify intraday tables: {e}")
 
@@ -633,8 +649,7 @@ def is_checkpoint_already_notified(pipeline_url: str, auth_token: str, trade_dat
     try:
         results = query_turso_pipeline(pipeline_url, auth_token, reqs)
         if results and results[0].get("type") == "ok":
-            res = results[0]["response"]["result"]
-            rows = parse_turso_result_rows(res)
+            rows = _rows_from_result(results[0])
             if rows and (rows[0].get("cnt") or 0) > 0:
                 return True
     except Exception as e:
@@ -677,8 +692,7 @@ def has_intraday_data_for_date(pipeline_url: str, auth_token: str, trade_date: s
     try:
         results = query_turso_pipeline(pipeline_url, auth_token, reqs)
         if results and results[0].get("type") == "ok":
-            res = results[0]["response"]["result"]
-            rows = parse_turso_result_rows(res)
+            rows = _rows_from_result(results[0])
             if rows and (rows[0].get("cnt") or 0) > 0:
                 return True
     except Exception as e:
@@ -688,16 +702,17 @@ def has_intraday_data_for_date(pipeline_url: str, auth_token: str, trade_date: s
 
 def is_worker_already_active(pipeline_url: str, auth_token: str, now_bkk: datetime, max_age_seconds: int = 180) -> bool:
     """
-    Checks if another worker has captured ticks in futures_snapshots today within the last max_age_seconds (default 3 min).
-    Prevents duplicate concurrent workers (e.g. backup cron trigger while primary is running).
+    Checks if another session worker has captured ticks in futures_snapshots today within the last max_age_seconds (default 3 min).
+    Requires at least 2 distinct recent timestamps so a single --once snapshot does not block --session,
+    and allows up to 30s of negative clock skew between runners.
     """
     today_str = now_bkk.strftime("%Y-%m-%d")
     sql = """
-    SELECT captured_at_bkk 
-    FROM futures_snapshots 
-    WHERE captured_at_bkk LIKE ? 
-    ORDER BY captured_at_bkk DESC 
-    LIMIT 1;
+    SELECT DISTINCT captured_at_bkk
+    FROM futures_snapshots
+    WHERE captured_at_bkk LIKE ?
+    ORDER BY captured_at_bkk DESC
+    LIMIT 2;
     """
     reqs = [
         {"type": "execute", "stmt": {"sql": sql, "args": [to_turso_arg(f"{today_str}%")]}},
@@ -706,18 +721,28 @@ def is_worker_already_active(pipeline_url: str, auth_token: str, now_bkk: dateti
     try:
         results = query_turso_pipeline(pipeline_url, auth_token, reqs)
         if results and results[0].get("type") == "ok":
-            res = results[0]["response"]["result"]
-            rows = parse_turso_result_rows(res)
-            if rows and rows[0].get("captured_at_bkk"):
-                latest_ts_str = str(rows[0]["captured_at_bkk"])
-                latest_dt = BANGKOK_TZ.localize(datetime.strptime(latest_ts_str, "%Y-%m-%d %H:%M:%S"))
-                diff_sec = (now_bkk - latest_dt).total_seconds()
-                if 0 <= diff_sec < max_age_seconds:
-                    logger.info(
-                        f"[CONCURRENCY GUARD] Found active snapshot captured at {latest_ts_str} "
-                        f"({diff_sec:.0f}s ago < {max_age_seconds}s limit)."
-                    )
-                    return True
+            rows = _rows_from_result(results[0])
+            recent_count = 0
+            latest_ts_str = None
+            latest_diff = None
+            for row in rows:
+                ts_val = row.get("captured_at_bkk")
+                if not ts_val:
+                    continue
+                ts_str = str(ts_val)
+                dt = BANGKOK_TZ.localize(datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S"))
+                diff_sec = (now_bkk - dt).total_seconds()
+                if -30 <= diff_sec < max_age_seconds:
+                    recent_count += 1
+                    if latest_ts_str is None:
+                        latest_ts_str = ts_str
+                        latest_diff = diff_sec
+            if recent_count >= 2:
+                logger.info(
+                    f"[CONCURRENCY GUARD] Found active session snapshots (latest at {latest_ts_str}, "
+                    f"{latest_diff:.0f}s ago < {max_age_seconds}s limit)."
+                )
+                return True
     except Exception as e:
         logger.warning(f"[CONCURRENCY GUARD] Warning checking active worker in Turso: {e}")
     return False
@@ -732,8 +757,7 @@ def get_latest_turso_trade_date(pipeline_url: str, auth_token: str) -> Optional[
     try:
         results = query_turso_pipeline(pipeline_url, auth_token, reqs)
         if results and results[0].get("type") == "ok":
-            res = results[0]["response"]["result"]
-            rows = parse_turso_result_rows(res)
+            rows = _rows_from_result(results[0])
             if rows and rows[0].get("latest_dt"):
                 return str(rows[0]["latest_dt"])
     except Exception as e:
@@ -743,7 +767,7 @@ def get_latest_turso_trade_date(pipeline_url: str, auth_token: str) -> Optional[
 
 def query_turso_intraday_stats(pipeline_url: str, auth_token: str, trade_date: str) -> Dict[str, Any]:
     try:
-        dt = datetime.strptime(trade_date, "%Y-%m-%d").replace(tzinfo=BANGKOK_TZ)
+        dt = BANGKOK_TZ.localize(datetime.strptime(trade_date, "%Y-%m-%d"))
     except Exception:
         dt = datetime.now(BANGKOK_TZ)
     cand_fut, front_opt, _ = resolve_active_series_candidates(dt)
@@ -809,8 +833,7 @@ LIMIT 1;""", [like_prefix, front_fut_arg, front_fut_arg]),
 
     def get_first_row(idx: int) -> Dict[str, Any]:
         if idx < len(results) and results[idx].get("type") == "ok":
-            res = results[idx]["response"]["result"]
-            rows = parse_turso_result_rows(res)
+            rows = _rows_from_result(results[idx])
             if rows:
                 return rows[0]
         return {}
@@ -924,7 +947,7 @@ def _bar_age_minutes(max_ts, now_bkk: datetime) -> Optional[float]:
         if len(text) >= 10 and text[4] == "-":
             dt = datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=BANGKOK_TZ)
+                dt = BANGKOK_TZ.localize(dt)
         else:
             t = datetime.strptime(text, "%H:%M:%S" if text.count(":") == 2 else "%H:%M")
             dt = now_bkk.replace(hour=t.hour, minute=t.minute,
@@ -1104,8 +1127,10 @@ def send_critical_error_alert(
         plan_heading=None,
         show_divider=False,
     )
-    rep.add_measured(f"📏 <b>{error_title}</b>")
-    rep.add_measured(f"📏 <code>{error_detail}</code>")
+    safe_title = html.escape(str(error_title), quote=False)
+    safe_detail = html.escape(lifecycle.safe_error_text(error_detail), quote=False)
+    rep.add_measured(f"📏 <b>{safe_title}</b>")
+    rep.add_measured(f"📏 <code>{safe_detail}</code>")
     rep.add_watch("ตรวจ Turso / Settrade Open API · alert ถัดไปถูกจำกัดด้วย cooldown 15 นาที")
     return send_telegram_message(telegram_bot_token, telegram_chat_id, rep.build_telegram())
 
@@ -1118,7 +1143,8 @@ def check_and_send_checkpoints(
     chat_id: str,
     force_notify: bool = False,
     session_errors: int = 0,
-    cdc_stats: Optional[Dict[str, int]] = None
+    cdc_stats: Optional[Dict[str, int]] = None,
+    notified_cache: Optional[Set[Tuple[str, str]]] = None,
 ) -> bool:
     if not bot_token or not chat_id:
         logger.warning("[TELEGRAM] Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID. Checkpoint alerts skipped.")
@@ -1159,9 +1185,15 @@ def check_and_send_checkpoints(
     if not checkpoint:
         return False
 
+    cp_key = (today_str, checkpoint)
+    if notified_cache is not None and cp_key in notified_cache:
+        return False
+
     # 3. Check de-duplication log
     if is_checkpoint_already_notified(pipeline_url, turso_token, today_str, checkpoint):
         logger.debug(f"[TELEGRAM] Checkpoint {checkpoint} for {today_str} already sent today. Skipping.")
+        if notified_cache is not None:
+            notified_cache.add(cp_key)
         return False
 
     # 4. Market-Open Data Guard
@@ -1180,6 +1212,8 @@ def check_and_send_checkpoints(
     if success:
         now_ts_str = now_bkk.strftime("%Y-%m-%d %H:%M:%S")
         record_telegram_notification(pipeline_url, turso_token, today_str, checkpoint, now_ts_str)
+        if notified_cache is not None:
+            notified_cache.add(cp_key)
         logger.info(f"[TELEGRAM] Recorded checkpoint {checkpoint} for {today_str} into intraday_telegram_log.")
     return success
 
@@ -1206,6 +1240,7 @@ class SettradeClientManager:
         self.bid_offer_cache: Dict[str, Dict[str, Any]] = {}
         self.subscribed_topics: Set[str] = set()
         self._cache_lock = threading.Lock()
+        self._conn_lock = threading.RLock()
         self.last_auth_time: float = 0.0
         # Symbol whose ticks are echoed to the log (the front future). Set by the
         # session worker once the active series is resolved, instead of hardcoding
@@ -1239,49 +1274,51 @@ class SettradeClientManager:
 
     def stop_all_realtime(self) -> None:
         """Safely stops and disconnects all MQTT WebSocket connections in the pool."""
-        with self._cache_lock:
-            for conn in self.realtime_connections:
-                try:
-                    # The SDK only exposes the private _stop(); prefer a public
-                    # name if a future version adds one.
-                    stopper = getattr(conn, "stop", None) or getattr(conn, "_stop", None)
-                    if callable(stopper):
-                        stopper()
-                except Exception:
-                    pass
-            self.realtime_connections.clear()
-            self.subscribed_topics.clear()
+        with self._conn_lock:
+            with self._cache_lock:
+                for conn in self.realtime_connections:
+                    try:
+                        # The SDK only exposes the private _stop(); prefer a public
+                        # name if a future version adds one.
+                        stopper = getattr(conn, "stop", None) or getattr(conn, "_stop", None)
+                        if callable(stopper):
+                            stopper()
+                    except Exception:
+                        pass
+                self.realtime_connections.clear()
+                self.subscribed_topics.clear()
 
     def connect(self) -> None:
-        broker = self.broker_id
-        if self.is_sandbox:
-            config["environment"] = "uat"
-            if not broker or broker.upper() == "SANDBOX":
-                broker = Investor.SANDBOX
+        with self._conn_lock:
+            broker = self.broker_id
+            if self.is_sandbox:
+                config["environment"] = "uat"
+                if not broker or broker.upper() == "SANDBOX":
+                    broker = Investor.SANDBOX
 
-        logger.info(f"[SETTRADE] Authenticating Open API (broker: {broker}, sandbox: {self.is_sandbox})...")
-        try:
-            self.investor = Investor(
-                app_id=self.app_id,
-                app_secret=self.app_secret,
-                broker_id=broker,
-                app_code=self.app_code,
-                is_auto_queue=False
-            )
-            self.market_data = self.investor.MarketData()
-            self.last_auth_time = pytime.time()
-            logger.info("[SETTRADE] Open API authentication successful.")
+            logger.info(f"[SETTRADE] Authenticating Open API (broker: {broker}, sandbox: {self.is_sandbox})...")
+            try:
+                self.investor = Investor(
+                    app_id=self.app_id,
+                    app_secret=self.app_secret,
+                    broker_id=broker,
+                    app_code=self.app_code,
+                    is_auto_queue=False
+                )
+                self.market_data = self.investor.MarketData()
+                self.last_auth_time = pytime.time()
+                logger.info("[SETTRADE] Open API authentication successful.")
 
-            with self._cache_lock:
-                prev_subs = list(self.subscribed_topics)
-            self.stop_all_realtime()
+                with self._cache_lock:
+                    prev_subs = list(self.subscribed_topics)
+                self.stop_all_realtime()
 
-            if prev_subs:
-                self.subscribe_symbols(prev_subs)
+                if prev_subs:
+                    self.subscribe_symbols(prev_subs)
 
-        except Exception as e:
-            logger.error(f"[SETTRADE] Authentication failed: {e}")
-            raise RuntimeError(f"Settrade authentication failure: {e}") from e
+            except Exception as e:
+                logger.error(f"[SETTRADE] Authentication failed: {e}")
+                raise RuntimeError(f"Settrade authentication failure: {e}") from e
 
     def on_bid_offer(self, msg: Any) -> None:
         if not isinstance(msg, dict) or not msg.get("is_success"):
@@ -1315,6 +1352,13 @@ class SettradeClientManager:
                 last_p = prev_state["last"]
             if vol == 0.0 and prev_state and prev_state.get("volume"):
                 vol = prev_state["volume"]
+            prev_oi = (
+                self.latest_market_state.get(sym, {}).get("open_interest")
+                if sym in self.latest_market_state
+                else None
+            )
+            if prev_oi is None and prev_state:
+                prev_oi = prev_state.get("open_interest")
 
             current_tick = {
                 "symbol": sym,
@@ -1324,6 +1368,7 @@ class SettradeClientManager:
                 "ask_vol": ask_vol1,
                 "last": last_p,
                 "volume": vol,
+                "open_interest": prev_oi,
                 "captured_at_bkk": ts_str,
                 "updated_at": pytime.time()
             }
@@ -1350,39 +1395,81 @@ class SettradeClientManager:
         Settrade's per-connection limit (40) is NEVER exceeded while covering 100% of all strikes.
         Uses staggered handshake (250ms delay) to prevent connection storms.
         """
-        if not self.investor:
-            return
+        with self._conn_lock:
+            if not self.investor:
+                return
 
-        with self._cache_lock:
-            new_symbols = [s for s in symbols if s not in self.subscribed_topics]
+            with self._cache_lock:
+                new_symbols = [s for s in symbols if s not in self.subscribed_topics]
 
-        if not new_symbols:
-            return
+            if not new_symbols:
+                return
 
-        chunks = [new_symbols[i:i + max_per_conn] for i in range(0, len(new_symbols), max_per_conn)]
-        logger.info(
-            f"[REALTIME POOL] Subscribing {len(new_symbols)} symbols across {len(chunks)} connection(s) "
-            f"(Total tracked: {len(self.subscribed_topics) + len(new_symbols)})..."
-        )
+            chunks = [new_symbols[i:i + max_per_conn] for i in range(0, len(new_symbols), max_per_conn)]
+            logger.info(
+                f"[REALTIME POOL] Subscribing {len(new_symbols)} symbols across {len(chunks)} connection(s) "
+                f"(Total tracked: {len(self.subscribed_topics) + len(new_symbols)})..."
+            )
 
-        for chunk_idx, chunk in enumerate(chunks):
-            if chunk_idx > 0:
-                pytime.sleep(0.25)  # Staggered connect to avoid broker connection storms
-            try:
-                rt_conn = self.investor.RealtimeDataConnection()
-                with self._cache_lock:
-                    self.realtime_connections.append(rt_conn)
-                for sym in chunk:
-                    try:
-                        sub = rt_conn.subscribe_bid_offer(sym, self.on_bid_offer)
-                        sub.start()
-                        with self._cache_lock:
-                            self.subscribed_topics.add(sym)
-                    except Exception as sym_err:
-                        logger.debug(f"[REALTIME] Subscription error for {sym}: {sym_err}")
-                logger.info(f"[REALTIME POOL] Connection #{len(self.realtime_connections)} streaming {len(chunk)} symbols.")
-            except Exception as conn_err:
-                logger.warning(f"[REALTIME POOL] Failed to create connection for chunk #{chunk_idx}: {conn_err}")
+            for chunk_idx, chunk in enumerate(chunks):
+                if chunk_idx > 0:
+                    pytime.sleep(0.25)  # Staggered connect to avoid broker connection storms
+                try:
+                    rt_conn = self.investor.RealtimeDataConnection()
+                    with self._cache_lock:
+                        self.realtime_connections.append(rt_conn)
+                    for sym in chunk:
+                        try:
+                            sub = rt_conn.subscribe_bid_offer(sym, self.on_bid_offer)
+                            sub.start()
+                            with self._cache_lock:
+                                self.subscribed_topics.add(sym)
+                        except Exception as sym_err:
+                            logger.debug(f"[REALTIME] Subscription error for {sym}: {sym_err}")
+                    logger.info(f"[REALTIME POOL] Connection #{len(self.realtime_connections)} streaming {len(chunk)} symbols.")
+                except Exception as conn_err:
+                    logger.warning(f"[REALTIME POOL] Failed to create connection for chunk #{chunk_idx}: {conn_err}")
+
+    @staticmethod
+    def _append_snapshot_row(
+        it: Dict[str, Any],
+        captured_at_bkk: str,
+        futures_rows: List[Dict[str, Any]],
+        options_rows: List[Dict[str, Any]],
+    ) -> None:
+        sym = it["symbol"]
+        if sym.startswith("S50") and ("C" in sym[6:] or "P" in sym[6:]):
+            m = re.match(r"^S50([A-Z]\d{2})([CP])(\d+)$", sym)
+            if not m:
+                logger.warning(f"[CDC] Skipping unparseable option symbol: {sym}")
+                return
+            ser, o_type, k_str = m.groups()
+            options_rows.append({
+                "captured_at_bkk": captured_at_bkk,
+                "symbol": sym,
+                "series": ser,
+                "strike": float(k_str),
+                "option_type": o_type,
+                "bid": it.get("bid"),
+                "ask": it.get("ask"),
+                "bid_vol": it.get("bid_vol", 0.0),
+                "ask_vol": it.get("ask_vol", 0.0),
+                "last": it.get("last"),
+                "volume": it.get("volume", 0.0),
+                "open_interest": it.get("open_interest")
+            })
+        else:
+            futures_rows.append({
+                "captured_at_bkk": captured_at_bkk,
+                "symbol": sym,
+                "bid": it.get("bid"),
+                "ask": it.get("ask"),
+                "bid_vol": it.get("bid_vol", 0.0),
+                "ask_vol": it.get("ask_vol", 0.0),
+                "last": it.get("last"),
+                "volume": it.get("volume", 0.0),
+                "open_interest": it.get("open_interest")
+            })
 
     def flush_coalesced_buffer(self, turso_pipeline_url: str, turso_token: str) -> int:
         """
@@ -1392,66 +1479,26 @@ class SettradeClientManager:
         with self._cache_lock:
             if not self.coalesced_buffer:
                 return 0
-            items_to_flush = list(self.coalesced_buffer.values())
-            self.coalesced_buffer.clear()
-            for it in items_to_flush:
-                self.last_persisted_state[it["symbol"]] = it
+            flushed_entries = [
+                (sym, raw_it, dict(raw_it))
+                for sym, raw_it in self.coalesced_buffer.items()
+            ]
 
-        futures_rows = []
-        options_rows = []
-        for it in items_to_flush:
-            sym = it["symbol"]
-            if sym.startswith("S50") and ("C" in sym[6:] or "P" in sym[6:]):
-                m = re.match(r"^S50([A-Z]\d{2})([CP])(\d+)$", sym)
-                if m:
-                    ser, o_type, k_str = m.groups()
-                    options_rows.append({
-                        "captured_at_bkk": it["captured_at_bkk"],
-                        "symbol": sym,
-                        "series": ser,
-                        "strike": float(k_str),
-                        "option_type": o_type,
-                        "bid": it.get("bid"),
-                        "ask": it.get("ask"),
-                        "bid_vol": it.get("bid_vol", 0.0),
-                        "ask_vol": it.get("ask_vol", 0.0),
-                        "last": it.get("last"),
-                        "volume": it.get("volume", 0.0),
-                        "open_interest": it.get("open_interest")
-                    })
-                else:
-                    options_rows.append({
-                        "captured_at_bkk": it["captured_at_bkk"],
-                        "symbol": sym,
-                        "series": sym[3:6],
-                        "strike": 0.0,
-                        "option_type": "C",
-                        "bid": it.get("bid"),
-                        "ask": it.get("ask"),
-                        "bid_vol": it.get("bid_vol", 0.0),
-                        "ask_vol": it.get("ask_vol", 0.0),
-                        "last": it.get("last"),
-                        "volume": it.get("volume", 0.0),
-                        "open_interest": it.get("open_interest")
-                    })
-            else:
-                futures_rows.append({
-                    "captured_at_bkk": it["captured_at_bkk"],
-                    "symbol": sym,
-                    "bid": it.get("bid"),
-                    "ask": it.get("ask"),
-                    "bid_vol": it.get("bid_vol", 0.0),
-                    "ask_vol": it.get("ask_vol", 0.0),
-                    "last": it.get("last"),
-                    "volume": it.get("volume", 0.0),
-                    "open_interest": it.get("open_interest")
-                })
+        futures_rows: List[Dict[str, Any]] = []
+        options_rows: List[Dict[str, Any]] = []
+        for _, _, it in flushed_entries:
+            self._append_snapshot_row(it, it["captured_at_bkk"], futures_rows, options_rows)
 
         save_cdc_batch_to_turso(turso_pipeline_url, turso_token, futures_rows, options_rows)
         with self._cache_lock:
+            for sym, raw_it, frozen_it in flushed_entries:
+                self.last_persisted_state[sym] = frozen_it
+                cur = self.coalesced_buffer.get(sym)
+                if cur is raw_it and cur == frozen_it:
+                    self.coalesced_buffer.pop(sym, None)
             self.cdc_stats["flushes"] += 1
-            self.cdc_stats["rows_written"] += len(items_to_flush)
-        return len(items_to_flush)
+            self.cdc_stats["rows_written"] += len(flushed_entries)
+        return len(flushed_entries)
 
     def capture_baseline_snapshot(
         self,
@@ -1473,42 +1520,10 @@ class SettradeClientManager:
             logger.warning(f"[BASELINE SNAPSHOT] No symbols in cache for checkpoint {checkpoint_name}.")
             return 0, 0
 
-        futures_rows = []
-        options_rows = []
+        futures_rows: List[Dict[str, Any]] = []
+        options_rows: List[Dict[str, Any]] = []
         for it in cached_symbols:
-            sym = it["symbol"]
-            row = dict(it)
-            row["captured_at_bkk"] = ts_str
-            if sym.startswith("S50") and ("C" in sym[6:] or "P" in sym[6:]):
-                m = re.match(r"^S50([A-Z]\d{2})([CP])(\d+)$", sym)
-                if m:
-                    ser, o_type, k_str = m.groups()
-                    options_rows.append({
-                        "captured_at_bkk": ts_str,
-                        "symbol": sym,
-                        "series": ser,
-                        "strike": float(k_str),
-                        "option_type": o_type,
-                        "bid": row.get("bid"),
-                        "ask": row.get("ask"),
-                        "bid_vol": row.get("bid_vol", 0.0),
-                        "ask_vol": row.get("ask_vol", 0.0),
-                        "last": row.get("last"),
-                        "volume": row.get("volume", 0.0),
-                        "open_interest": row.get("open_interest")
-                    })
-            else:
-                futures_rows.append({
-                    "captured_at_bkk": ts_str,
-                    "symbol": sym,
-                    "bid": row.get("bid"),
-                    "ask": row.get("ask"),
-                    "bid_vol": row.get("bid_vol", 0.0),
-                    "ask_vol": row.get("ask_vol", 0.0),
-                    "last": row.get("last"),
-                    "volume": row.get("volume", 0.0),
-                    "open_interest": row.get("open_interest")
-                })
+            self._append_snapshot_row(it, ts_str, futures_rows, options_rows)
 
         save_cdc_batch_to_turso(turso_pipeline_url, turso_token, futures_rows, options_rows)
         with self._cache_lock:
@@ -1542,14 +1557,16 @@ class SettradeClientManager:
 
     def ensure_authenticated(self, max_age_seconds: float = 7200.0) -> None:
         """Proactively re-authenticates if token age exceeds max_age_seconds (default 2 hours)."""
-        if self.investor is None or (pytime.time() - self.last_auth_time) > max_age_seconds:
-            logger.info("[SETTRADE] Token age threshold reached or uninitialized. Re-authenticating...")
-            self.connect()
+        with self._conn_lock:
+            if self.investor is None or (pytime.time() - self.last_auth_time) > max_age_seconds:
+                logger.info("[SETTRADE] Token age threshold reached or uninitialized. Re-authenticating...")
+                self.connect()
 
     def handle_auth_failure(self) -> None:
         """Forced re-authentication on auth-related exceptions."""
-        logger.warning("[SETTRADE] Authentication error encountered. Re-authenticating immediately...")
-        self.connect()
+        with self._conn_lock:
+            logger.warning("[SETTRADE] Authentication error encountered. Re-authenticating immediately...")
+            self.connect()
 
 
 # ==============================================================================
@@ -1588,6 +1605,8 @@ def fetch_option_quote_task(
                 "option_type": opt_type,
                 "bid": fields["bid"],
                 "ask": fields["ask"],
+                "bid_vol": fields.get("bid_vol", 0.0),
+                "ask_vol": fields.get("ask_vol", 0.0),
                 "last": fields["last"],
                 "volume": fields["volume"],
                 "open_interest": fields["open_interest"]
@@ -1669,6 +1688,8 @@ def collect_and_save_snapshot(
                     "symbol": symbol,
                     "bid": fields["bid"],
                     "ask": fields["ask"],
+                    "bid_vol": fields.get("bid_vol", 0.0),
+                    "ask_vol": fields.get("ask_vol", 0.0),
                     "last": fields["last"],
                     "volume": fields["volume"],
                     "open_interest": fields["open_interest"]
@@ -1785,10 +1806,11 @@ def wait_for_market_open(target_open_time: time, session_name: str) -> None:
     logger.info(f"[SESSION] Market open time reached ({datetime.now(BANGKOK_TZ).strftime('%H:%M:%S')}). Commencing 1-minute collection loop.")
 
 
-def check_holiday_early_exit(market_data: Any, front_opt_series: str, now_bkk: datetime) -> None:
+def check_holiday_early_exit(market_data: Any, front_opt_series: str, now_bkk: datetime) -> bool:
     """
     10 minutes past market open (09:55 or 13:55), checks whether today's trading
-    activity has started on Front Futures or SET50. If no today candles exist, exits gracefully (sys.exit(0)).
+    activity has started on Front Futures or SET50. If no today candles exist, exits with code 3 (sys.exit(3)).
+    Returns True if live market activity was verified, False if verification failed due to an API outage or missing data.
     """
     front_fut_symbol = f"S50{front_opt_series}"
     logger.info(f"[GUARD] Verifying live market activity on {front_fut_symbol} (10 min past market open)...")
@@ -1826,8 +1848,12 @@ def check_holiday_early_exit(market_data: Any, front_opt_series: str, now_bkk: d
                 f"[GUARD] Live market verified: Latest 1m candle for {front_fut_symbol} is "
                 f"{candle_dt.strftime('%Y-%m-%d %H:%M')}. Market is ACTIVE."
             )
+            return True
+        logger.warning(f"[GUARD] Empty candlestick response for {front_fut_symbol}; market activity not yet verified.")
+        return False
     except Exception as e:
         logger.warning(f"[GUARD] Could not verify market activity via {front_fut_symbol}: {e}")
+        return False
 
 
 # ==============================================================================
@@ -1993,10 +2019,11 @@ def run_session_worker(
                     if elapsed > 30.0:
                         logger.error(f"[WATCHDOG] Stream stalled for {elapsed:.1f}s (>30s). Triggering auto-reconnect of Realtime Pool...")
                         try:
-                            settrade_mgr.stop_all_realtime()
-                            settrade_mgr.ensure_authenticated()
-                            settrade_mgr.subscribe_symbols(all_symbols)
-                            settrade_mgr.reset_watchdog_timer()
+                            with settrade_mgr._conn_lock:
+                                settrade_mgr.stop_all_realtime()
+                                settrade_mgr.ensure_authenticated()
+                                settrade_mgr.subscribe_symbols(all_symbols)
+                                settrade_mgr.reset_watchdog_timer()
                             logger.info("[WATCHDOG] Realtime Pool auto-reconnect complete.")
                         except Exception as recon_err:
                             logger.error(f"[WATCHDOG] Reconnect error: {recon_err}")
@@ -2008,186 +2035,220 @@ def run_session_worker(
                             )
         logger.info("[CDC WATCHDOG] Active watchdog thread exiting.")
 
+    if telegram_bot_token and telegram_chat_id:
+        ensure_telegram_log_table(turso_pipeline_url, turso_token)
+
     flush_thread = threading.Thread(target=cdc_flush_loop, daemon=True, name="CDCFlushThread")
     watchdog_thread = threading.Thread(target=cdc_watchdog_loop, daemon=True, name="CDCWatchdogThread")
     flush_thread.start()
     watchdog_thread.start()
 
-    # 5. Pre-Market Standby: Wait precisely until market open time (:00 seconds)
-    now_bkk = datetime.now(BANGKOK_TZ)
-    if not force and now_bkk.time() < market_open_time:
-        logger.info(
-            f"[PRE-WARM] Pre-warm complete before {market_open_time.strftime('%H:%M:%S')}. "
-            f"WebSocket pool active ({len(settrade_mgr.realtime_connections)} conns, {len(settrade_mgr.subscribed_topics)} topics). "
-            f"Standing by for market open..."
-        )
-        wait_for_market_open(market_open_time, session_name)
-        # Note: Do NOT clear_session_cache() here so pre-warmed state is preserved for baseline!
-
-    # Reset watchdog timer at market open so pre-market silence does not trigger false reconnect
-    settrade_mgr.reset_watchdog_timer()
-
-    # Re-check Concurrency Guard after market open standby
-    now_bkk = datetime.now(BANGKOK_TZ)
-    if not force and is_worker_already_active(turso_pipeline_url, turso_token, now_bkk):
-        print("Another worker is already active. Exiting cleanly.")
-        logger.info("[GUARD] Another worker is already active. Exiting cleanly (sys.exit(0)).")
-        sys.exit(0)
-
-    market_verified = False
+    skip_final_flush = False
     session_error_count = 0
-    triggered_baselines: Set[str] = set()
-    last_spot_minute = -1
+    notified_checkpoints: Set[Tuple[str, str]] = set()
+    normal_exit = False
 
-    # 6. Session Worker Loop (1-second precision loop)
-    logger.info(f"--- [CDC LOOP] Realtime Event Capture Loop Engaged (Session: {session_name}) ---")
-    while True:
-        loop_now = datetime.now(BANGKOK_TZ)
-        loop_time = loop_now.time()
+    try:
+        # 5. Pre-Market Standby: Wait precisely until market open time (:00 seconds)
+        now_bkk = datetime.now(BANGKOK_TZ)
+        if not force and now_bkk.time() < market_open_time:
+            logger.info(
+                f"[PRE-WARM] Pre-warm complete before {market_open_time.strftime('%H:%M:%S')}. "
+                f"WebSocket pool active ({len(settrade_mgr.realtime_connections)} conns, {len(settrade_mgr.subscribed_topics)} topics). "
+                f"Standing by for market open..."
+            )
+            wait_for_market_open(market_open_time, session_name)
+            # Note: Do NOT clear_session_cache() here so pre-warmed state is preserved for baseline!
 
-        # Check cutoff / graceful exit condition (12:30:05 morning, 16:55:05 afternoon)
-        if not force:
-            if session_name == "MORNING" and loop_time >= time(12, 30, 5):
-                logger.info("[SESSION] Reached morning cutoff time (12:30:05). Stopping capture.")
-                break
-            elif session_name == "AFTERNOON" and loop_time >= time(16, 55, 5):
-                logger.info("[SESSION] Reached afternoon cutoff time (16:55:05). Stopping capture.")
-                break
-            elif forced_session_deadline is not None and loop_now >= forced_session_deadline:
+        # Reset watchdog timer at market open so pre-market silence does not trigger false reconnect
+        settrade_mgr.reset_watchdog_timer()
+
+        # Re-check Concurrency Guard after market open standby
+        now_bkk = datetime.now(BANGKOK_TZ)
+        if not force and is_worker_already_active(turso_pipeline_url, turso_token, now_bkk):
+            skip_final_flush = True
+            print("Another worker is already active. Exiting cleanly.")
+            logger.info("[GUARD] Another worker is already active. Exiting cleanly (sys.exit(0)).")
+            sys.exit(0)
+
+        market_verified = False
+        triggered_baselines: Set[str] = set()
+        last_spot_minute = -1
+        last_checkpoint_eval_minute = -1
+        last_holiday_check_minute = -1
+
+        # 6. Session Worker Loop (1-second precision loop)
+        logger.info(f"--- [CDC LOOP] Realtime Event Capture Loop Engaged (Session: {session_name}) ---")
+        while True:
+            loop_now = datetime.now(BANGKOK_TZ)
+            loop_time = loop_now.time()
+
+            # Check forced deadline even when force=True (--session --force)
+            if forced_session_deadline is not None and loop_now >= forced_session_deadline:
                 logger.info(
                     f"[SESSION] Reached forced session deadline "
                     f"({forced_session_deadline.strftime('%Y-%m-%d %H:%M:%S')}). Exiting gracefully."
                 )
                 break
-            elif session_cfg is not None and loop_time >= session_end_time:
-                logger.info(f"[SESSION] Reached session end time ({session_end_time.strftime('%H:%M:%S')}). Exiting gracefully.")
-                break
 
-        # Proactive token re-auth check
-        try:
-            settrade_mgr.ensure_authenticated()
-        except Exception as e:
-            logger.warning(f"[SETTRADE] Proactive auth refresh warning: {e}")
+            # Check cutoff / graceful exit condition (12:30:05 morning, 16:55:05 afternoon)
+            if not force:
+                if session_name == "MORNING" and loop_time >= time(12, 30, 5):
+                    logger.info("[SESSION] Reached morning cutoff time (12:30:05). Stopping capture.")
+                    break
+                elif session_name == "AFTERNOON" and loop_time >= time(16, 55, 5):
+                    logger.info("[SESSION] Reached afternoon cutoff time (16:55:05). Stopping capture.")
+                    break
+                elif session_cfg is not None and loop_time >= session_end_time:
+                    logger.info(f"[SESSION] Reached session end time ({session_end_time.strftime('%H:%M:%S')}). Exiting gracefully.")
+                    break
 
-        # 1-minute Spot & Front Futures Last Price capture (:00 second of every minute)
-        if loop_now.minute != last_spot_minute and loop_now.second >= 0:
-            last_spot_minute = loop_now.minute
-            ts_str = loop_now.strftime("%Y-%m-%d %H:%M:%S")
+            # Proactive token re-auth check
             try:
-                spot_row = fetch_spot_snapshot(settrade_mgr.market_data, ts_str)
-                if spot_row:
-                    save_cdc_batch_to_turso(turso_pipeline_url, turso_token, futures_rows=[], options_rows=[], spot_rows=[spot_row])
-            except Exception as spot_err:
-                session_error_count += 1
-                logger.warning(f"[SPOT ERROR] Could not save SET50 Spot at {ts_str}: {spot_err}")
-
-            # Also refresh Front Month Futures last price & volume from quote
-            try:
-                fut_quote = settrade_mgr.market_data.get_quote_symbol(front_fut_symbol)
-                if fut_quote:
-                    fut_fields = extract_derivatives_data(fut_quote)
-                    if fut_fields.get("last") is not None:
-                        with settrade_mgr._cache_lock:
-                            existing = settrade_mgr.latest_market_state.get(front_fut_symbol)
-                            if existing is None:
-                                st = {
-                                    "symbol": front_fut_symbol,
-                                    "captured_at_bkk": ts_str,
-                                    "bid": fut_fields.get("bid"),
-                                    "ask": fut_fields.get("ask"),
-                                    "bid_vol": fut_fields.get("bid_vol", 0.0),
-                                    "ask_vol": fut_fields.get("ask_vol", 0.0),
-                                    "last": fut_fields.get("last"),
-                                    "volume": fut_fields.get("volume", 0.0),
-                                    "open_interest": fut_fields.get("open_interest"),
-                                    "updated_at": pytime.time(),
-                                }
-                            else:
-                                st = existing
-                                st["last"] = fut_fields["last"]
-                                if fut_fields.get("volume"):
-                                    st["volume"] = fut_fields["volume"]
-                                if fut_fields.get("open_interest"):
-                                    st["open_interest"] = fut_fields["open_interest"]
-                            settrade_mgr.latest_market_state[front_fut_symbol] = st
-
-                            if front_fut_symbol in settrade_mgr.coalesced_buffer:
-                                settrade_mgr.coalesced_buffer[front_fut_symbol]["last"] = fut_fields["last"]
-                                if fut_fields.get("volume"):
-                                    settrade_mgr.coalesced_buffer[front_fut_symbol]["volume"] = fut_fields["volume"]
-                            else:
-                                settrade_mgr.coalesced_buffer[front_fut_symbol] = dict(st)
-                                settrade_mgr.cdc_stats["changed"] += 1
-            except Exception as fut_err:
-                logger.debug(f"[FUTURES QUOTE] Could not refresh {front_fut_symbol} quote: {fut_err}")
-
-        # Baseline Snapshot Trigger (09:45, 12:30, 13:45, 16:55 + 30-min heartbeats)
-        h, m = loop_time.hour, loop_time.minute
-        ts_minute_key = f"{loop_now.strftime('%Y%m%d')}_{h:02d}{m:02d}"
-        if ts_minute_key not in triggered_baselines:
-            checkpoint_name = None
-            if h == 9 and m == 45:
-                checkpoint_name = "09:45_MORNING_OPEN"
-            elif h == 12 and m == 30:
-                checkpoint_name = "12:30_MIDDAY_CLOSE"
-            elif h == 13 and m == 45:
-                checkpoint_name = "13:45_AFTERNOON_OPEN"
-            elif h == 16 and m == 55:
-                checkpoint_name = "16:55_EVENING_CLOSE"
-            elif m in (15, 45):
-                in_market = (time(9, 45) <= loop_time <= time(12, 30)) or (time(13, 45) <= loop_time <= time(16, 55))
-                if in_market:
-                    checkpoint_name = f"{h:02d}:{m:02d}_HEARTBEAT_30M"
-
-            if checkpoint_name:
-                triggered_baselines.add(ts_minute_key)
-                try:
-                    f_c, o_c = settrade_mgr.capture_baseline_snapshot(
-                        turso_pipeline_url, turso_token, checkpoint_name
-                    )
-                    logger.info(f"[BASELINE] Saved baseline {checkpoint_name}: {f_c} fut, {o_c} opt.")
-                except Exception as b_err:
-                    session_error_count += 1
-                    logger.error(f"[BASELINE ERROR] Failed to save baseline snapshot {checkpoint_name}: {b_err}")
-
-        # 10-minute Holiday / Inactive market check
-        if not market_verified and not force and loop_time >= verify_holiday_time:
-            check_holiday_early_exit(settrade_mgr.market_data, front_opt_series, loop_now)
-            market_verified = True
-
-        # Telegram 4-checkpoint alerts evaluation (10:00, 12:30, 14:00, 16:55)
-        if telegram_bot_token and telegram_chat_id:
-            try:
-                check_and_send_checkpoints(
-                    loop_now, turso_pipeline_url, turso_token,
-                    telegram_bot_token, telegram_chat_id, force_notify=False,
-                    session_errors=session_error_count,
-                    cdc_stats=settrade_mgr.cdc_stats
-                )
+                settrade_mgr.ensure_authenticated()
             except Exception as e:
-                logger.warning(f"[TELEGRAM] Checkpoint alert error: {e}")
+                logger.warning(f"[SETTRADE] Proactive auth refresh warning: {e}")
 
-        # Sleep until next second
-        pytime.sleep(1.0)
+            # 1-minute Spot & Front Futures Last Price capture (:00 second of every minute)
+            if loop_now.minute != last_spot_minute and loop_now.second >= 0:
+                last_spot_minute = loop_now.minute
+                ts_str = loop_now.strftime("%Y-%m-%d %H:%M:%S")
+                try:
+                    spot_row = fetch_spot_snapshot(settrade_mgr.market_data, ts_str)
+                    if spot_row:
+                        save_cdc_batch_to_turso(turso_pipeline_url, turso_token, futures_rows=[], options_rows=[], spot_rows=[spot_row])
+                except Exception as spot_err:
+                    session_error_count += 1
+                    logger.warning(f"[SPOT ERROR] Could not save SET50 Spot at {ts_str}: {spot_err}")
 
-    # Teardown
-    stop_event.set()
-    flush_thread.join(timeout=5.0)
-    watchdog_thread.join(timeout=5.0)
-    try:
-        settrade_mgr.flush_coalesced_buffer(turso_pipeline_url, turso_token)
-    except Exception as fe:
-        logger.warning(f"[TEARDOWN] Final flush error: {fe}")
-    settrade_mgr.stop_all_realtime()
+                # Also refresh Front Month Futures last price & volume from quote
+                try:
+                    fut_quote = settrade_mgr.market_data.get_quote_symbol(front_fut_symbol)
+                    if fut_quote:
+                        fut_fields = extract_derivatives_data(fut_quote)
+                        if fut_fields.get("last") is not None:
+                            with settrade_mgr._cache_lock:
+                                now_ts = pytime.time()
+                                existing = settrade_mgr.latest_market_state.get(front_fut_symbol)
+                                if existing is None:
+                                    st = {
+                                        "symbol": front_fut_symbol,
+                                        "captured_at_bkk": ts_str,
+                                        "bid": fut_fields.get("bid"),
+                                        "ask": fut_fields.get("ask"),
+                                        "bid_vol": fut_fields.get("bid_vol", 0.0),
+                                        "ask_vol": fut_fields.get("ask_vol", 0.0),
+                                        "last": fut_fields.get("last"),
+                                        "volume": fut_fields.get("volume", 0.0),
+                                        "open_interest": fut_fields.get("open_interest"),
+                                        "updated_at": now_ts,
+                                    }
+                                else:
+                                    st = dict(existing)
+                                    st["captured_at_bkk"] = ts_str
+                                    st["updated_at"] = now_ts
+                                    st["last"] = fut_fields["last"]
+                                    if fut_fields.get("volume"):
+                                        st["volume"] = fut_fields["volume"]
+                                    if fut_fields.get("open_interest") is not None:
+                                        st["open_interest"] = fut_fields["open_interest"]
+                                settrade_mgr.latest_market_state[front_fut_symbol] = st
+
+                                if front_fut_symbol in settrade_mgr.coalesced_buffer:
+                                    buf_entry = settrade_mgr.coalesced_buffer[front_fut_symbol]
+                                    buf_entry["captured_at_bkk"] = ts_str
+                                    buf_entry["updated_at"] = now_ts
+                                    buf_entry["last"] = fut_fields["last"]
+                                    if fut_fields.get("volume"):
+                                        buf_entry["volume"] = fut_fields["volume"]
+                                    if fut_fields.get("open_interest") is not None:
+                                        buf_entry["open_interest"] = fut_fields["open_interest"]
+                                else:
+                                    settrade_mgr.coalesced_buffer[front_fut_symbol] = dict(st)
+                                    settrade_mgr.cdc_stats["changed"] += 1
+                except Exception as fut_err:
+                    logger.debug(f"[FUTURES QUOTE] Could not refresh {front_fut_symbol} quote: {fut_err}")
+
+            # Baseline Snapshot Trigger (09:45, 12:30, 13:45, 16:55 + 30-min heartbeats)
+            h, m = loop_time.hour, loop_time.minute
+            ts_minute_key = f"{loop_now.strftime('%Y%m%d')}_{h:02d}{m:02d}"
+            if ts_minute_key not in triggered_baselines:
+                checkpoint_name = None
+                if h == 9 and m == 45:
+                    checkpoint_name = "09:45_MORNING_OPEN"
+                elif h == 12 and m == 30:
+                    checkpoint_name = "12:30_MIDDAY_CLOSE"
+                elif h == 13 and m == 45:
+                    checkpoint_name = "13:45_AFTERNOON_OPEN"
+                elif h == 16 and m == 55:
+                    checkpoint_name = "16:55_EVENING_CLOSE"
+                elif m in (15, 45):
+                    in_market = (time(9, 45) <= loop_time <= time(12, 30)) or (time(13, 45) <= loop_time <= time(16, 55))
+                    if in_market:
+                        checkpoint_name = f"{h:02d}:{m:02d}_HEARTBEAT_30M"
+
+                if checkpoint_name:
+                    triggered_baselines.add(ts_minute_key)
+                    try:
+                        f_c, o_c = settrade_mgr.capture_baseline_snapshot(
+                            turso_pipeline_url, turso_token, checkpoint_name
+                        )
+                        logger.info(f"[BASELINE] Saved baseline {checkpoint_name}: {f_c} fut, {o_c} opt.")
+                    except Exception as b_err:
+                        session_error_count += 1
+                        logger.error(f"[BASELINE ERROR] Failed to save baseline snapshot {checkpoint_name}: {b_err}")
+
+            # 10-minute Holiday / Inactive market check
+            if not market_verified and not force and loop_time >= verify_holiday_time and loop_now.minute != last_holiday_check_minute:
+                last_holiday_check_minute = loop_now.minute
+                if check_holiday_early_exit(settrade_mgr.market_data, front_opt_series, loop_now):
+                    market_verified = True
+
+            # Telegram 4-checkpoint alerts evaluation (10:00, 12:30, 14:00, 16:55)
+            if telegram_bot_token and telegram_chat_id:
+                cp = get_current_checkpoint(loop_time)
+                cp_key = (loop_now.strftime("%Y-%m-%d"), cp) if cp else None
+                if cp_key and cp_key not in notified_checkpoints and loop_now.minute != last_checkpoint_eval_minute:
+                    last_checkpoint_eval_minute = loop_now.minute
+                    try:
+                        check_and_send_checkpoints(
+                            loop_now, turso_pipeline_url, turso_token,
+                            telegram_bot_token, telegram_chat_id, force_notify=False,
+                            session_errors=session_error_count,
+                            cdc_stats=settrade_mgr.cdc_stats,
+                            notified_cache=notified_checkpoints,
+                        )
+                    except Exception as e:
+                        logger.warning(f"[TELEGRAM] Checkpoint alert error: {e}")
+
+            # Sleep until next second
+            pytime.sleep(1.0)
+
+        normal_exit = True
+    finally:
+        # Teardown
+        stop_event.set()
+        flush_thread.join(timeout=5.0)
+        watchdog_thread.join(timeout=5.0)
+        if not skip_final_flush:
+            if not flush_thread.is_alive():
+                try:
+                    settrade_mgr.flush_coalesced_buffer(turso_pipeline_url, turso_token)
+                except Exception as fe:
+                    logger.warning(f"[TEARDOWN] Final flush error: {fe}")
+            else:
+                logger.warning("[TEARDOWN] CDCFlushThread still alive after 5.0s; skipping final flush to avoid concurrent write.")
+        settrade_mgr.stop_all_realtime()
 
     # Trigger final session checkpoint alert (MIDDAY_CLOSE or EVENING_CLOSE) if configured
-    if telegram_bot_token and telegram_chat_id:
+    if normal_exit and telegram_bot_token and telegram_chat_id:
         try:
             check_and_send_checkpoints(
                 datetime.now(BANGKOK_TZ), turso_pipeline_url, turso_token,
                 telegram_bot_token, telegram_chat_id, force_notify=False,
                 session_errors=session_error_count,
-                cdc_stats=settrade_mgr.cdc_stats
+                cdc_stats=settrade_mgr.cdc_stats,
+                notified_cache=notified_checkpoints,
             )
         except Exception as e:
             logger.warning(f"[TELEGRAM] Teardown checkpoint alert error: {e}")
@@ -2238,34 +2299,37 @@ def run_single_snapshot(
         futures_candidates=futures_candidates,
         all_strikes=all_strikes
     )
-    settrade_mgr.subscribe_symbols(all_symbols)
-    logger.info("[REALTIME] Waiting 2.0s for initial streaming quotes to arrive...")
-    pytime.sleep(2.0)
+    try:
+        settrade_mgr.subscribe_symbols(all_symbols)
+        logger.info("[REALTIME] Waiting 2.0s for initial streaming quotes to arrive...")
+        pytime.sleep(2.0)
 
-    spot_c, fut_c, opt_c = collect_and_save_snapshot(
-        market_data=settrade_mgr.market_data,
-        turso_pipeline_url=turso_pipeline_url,
-        turso_token=turso_token,
-        workers=workers,
-        max_rps=max_rps,
-        timestamp_bkk_str=ts_str,
-        now_bkk=now_bkk,
-        front_opt_series=front_opt_series,
-        next_opt_series=next_opt_series,
-        futures_candidates=futures_candidates,
-        settrade_mgr=settrade_mgr
-    )
+        spot_c, fut_c, opt_c = collect_and_save_snapshot(
+            market_data=settrade_mgr.market_data,
+            turso_pipeline_url=turso_pipeline_url,
+            turso_token=turso_token,
+            workers=workers,
+            max_rps=max_rps,
+            timestamp_bkk_str=ts_str,
+            now_bkk=now_bkk,
+            front_opt_series=front_opt_series,
+            next_opt_series=next_opt_series,
+            futures_candidates=futures_candidates,
+            settrade_mgr=settrade_mgr
+        )
 
-    if telegram_bot_token and telegram_chat_id:
-        try:
-            check_and_send_checkpoints(
-                now_bkk, turso_pipeline_url, turso_token,
-                telegram_bot_token, telegram_chat_id, force_notify=False
-            )
-        except Exception as e:
-            logger.warning(f"[TELEGRAM] Checkpoint evaluation error: {e}")
+        if telegram_bot_token and telegram_chat_id:
+            try:
+                check_and_send_checkpoints(
+                    now_bkk, turso_pipeline_url, turso_token,
+                    telegram_bot_token, telegram_chat_id, force_notify=False
+                )
+            except Exception as e:
+                logger.warning(f"[TELEGRAM] Checkpoint evaluation error: {e}")
 
-    logger.info(f"Single snapshot completed: Spot={spot_c}, Futures={fut_c}, Options={opt_c}")
+        logger.info(f"Single snapshot completed: Spot={spot_c}, Futures={fut_c}, Options={opt_c}")
+    finally:
+        settrade_mgr.stop_all_realtime()
     sys.exit(0)
 
 
@@ -2327,15 +2391,15 @@ def run_clean_db(pipeline_url: str, auth_token: str) -> None:
     Preserves thor_rates and other non-intraday reference tables.
     """
     logger.info("[CLEAN] Purging stale/incomplete intraday data from Turso Cloud SQLite...")
-    pre_counts = query_turso_pipeline(pipeline_url, auth_token, [
+    pre_counts = execute_pipeline(pipeline_url, auth_token, requests_list=[
         {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) as cnt FROM options_snapshots;"}},
         {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) as cnt FROM futures_snapshots;"}},
         {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) as cnt FROM spot_snapshots;"}},
         {"type": "close"},
-    ])
+    ], timeout=20)
     try:
         pre = [
-            int(parse_turso_result_rows(pre_counts[i]["response"]["result"])[0]["cnt"] or 0)
+            int(_rows_from_result(pre_counts[i])[0]["cnt"] or 0)
             for i in range(3)
         ]
         logger.warning(
@@ -2354,16 +2418,17 @@ def run_clean_db(pipeline_url: str, auth_token: str) -> None:
         {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM options_snapshots;"}},
         {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM futures_snapshots;"}},
         {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM spot_snapshots;"}},
+        {"type": "close"},
     ]
-    results = query_turso_pipeline(pipeline_url, auth_token, clean_stmts)
+    results = execute_pipeline(pipeline_url, auth_token, requests_list=clean_stmts, timeout=20)
 
     def _post_count(idx: int) -> Any:
         """Row count after the delete, or "unknown" when the response is short."""
         if idx >= len(results):
             return "unknown"
         try:
-            rows = results[idx]["response"]["result"]["rows"]
-            return int(rows[0][0]["value"])
+            _, rows = parse_turso_result(results[idx])
+            return int(rows[0][0])
         except (KeyError, IndexError, TypeError, ValueError):
             return "unknown"
 
@@ -2485,12 +2550,6 @@ def main() -> None:
     # when it fails. Before this, a session that died at 10:12 (or never started)
     # left nothing in Telegram - the only trace was a red Actions run.
     life_mode = "once" if args.once else "session"
-    life_detail = {
-        "workers": args.workers,
-        "max_rps": args.max_rps,
-        "force": args.force,
-        "sandbox": is_sandbox,
-    }
     tg_enabled = bool(telegram_bot_token and telegram_chat_id)
     started_at = pytime.time()
     try:

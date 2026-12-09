@@ -63,7 +63,7 @@ jobs:
             if [ "$MODE" = "notify" ]; then
               python collector.py --notify
             elif [ "$MODE" = "clean" ]; then
-              python collector.py --clean
+              python collector.py --clean --confirm-clean
             elif [ "$MODE" = "once" ]; then
               python collector.py --once $FORCE_FLAG
             else

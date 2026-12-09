@@ -80,7 +80,7 @@ class TestCDCCollector(unittest.TestCase):
         mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
         
         with patch("collector.datetime") as mock_dt:
-            mock_now = datetime(2026, 11, 20, 10, 15, 0, tzinfo=BANGKOK_TZ)
+            mock_now = BANGKOK_TZ.localize(datetime(2026, 11, 20, 10, 15, 0))
             mock_dt.now.return_value = mock_now
             mock_dt.strftime = datetime.strftime
 
@@ -300,7 +300,7 @@ class TestCDCCollector(unittest.TestCase):
         }
         with patch("collector.datetime") as mock_dt:
             # Within market hours: 10:15:00
-            mock_now = datetime(2026, 11, 20, 10, 15, 0, tzinfo=BANGKOK_TZ)
+            mock_now = BANGKOK_TZ.localize(datetime(2026, 11, 20, 10, 15, 0))
             mock_dt.now.return_value = mock_now
             mock_dt.strftime = datetime.strftime
             mgr.on_bid_offer(t1)
@@ -358,9 +358,9 @@ class TestCDCCollector(unittest.TestCase):
         self.assertEqual(get_current_checkpoint(time(17, 30)), "EVENING_CLOSE")
 
         # 5. Trading hours check at cutoff boundaries
-        fri_12_30_00 = datetime(2026, 11, 20, 12, 30, 0, tzinfo=BANGKOK_TZ)
-        fri_12_30_05 = datetime(2026, 11, 20, 12, 30, 5, tzinfo=BANGKOK_TZ)
-        fri_12_30_06 = datetime(2026, 11, 20, 12, 30, 6, tzinfo=BANGKOK_TZ)
+        fri_12_30_00 = BANGKOK_TZ.localize(datetime(2026, 11, 20, 12, 30, 0))
+        fri_12_30_05 = BANGKOK_TZ.localize(datetime(2026, 11, 20, 12, 30, 5))
+        fri_12_30_06 = BANGKOK_TZ.localize(datetime(2026, 11, 20, 12, 30, 6))
 
         in_h, _ = is_within_trading_hours(fri_12_30_00)
         self.assertTrue(in_h)
@@ -370,10 +370,10 @@ class TestCDCCollector(unittest.TestCase):
         self.assertFalse(in_h)
 
         # Afternoon trading hours boundaries (13:45:00 - 16:55:05)
-        fri_13_44_59 = datetime(2026, 11, 20, 13, 44, 59, tzinfo=BANGKOK_TZ)
-        fri_13_45_00 = datetime(2026, 11, 20, 13, 45, 0, tzinfo=BANGKOK_TZ)
-        fri_16_55_05 = datetime(2026, 11, 20, 16, 55, 5, tzinfo=BANGKOK_TZ)
-        fri_16_55_06 = datetime(2026, 11, 20, 16, 55, 6, tzinfo=BANGKOK_TZ)
+        fri_13_44_59 = BANGKOK_TZ.localize(datetime(2026, 11, 20, 13, 44, 59))
+        fri_13_45_00 = BANGKOK_TZ.localize(datetime(2026, 11, 20, 13, 45, 0))
+        fri_16_55_05 = BANGKOK_TZ.localize(datetime(2026, 11, 20, 16, 55, 5))
+        fri_16_55_06 = BANGKOK_TZ.localize(datetime(2026, 11, 20, 16, 55, 6))
 
         in_h, _ = is_within_trading_hours(fri_13_44_59)
         self.assertFalse(in_h)
@@ -445,10 +445,6 @@ class TestCleanModeGuard(unittest.TestCase):
         self.assertIn("--confirm-clean", refusal)
         self.assertIn("EVERY row", refusal)
         self.assertIsNone(clean_mode_guard(True, True))
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestHttpSessionPerThread(unittest.TestCase):
@@ -531,7 +527,7 @@ class TestSqlParameterisation(unittest.TestCase):
         from collector import is_worker_already_active
 
         mock_query.return_value = []
-        is_worker_already_active("https://dummy/v2/pipeline", "tok", datetime(2026, 11, 20, 10, 0, tzinfo=BANGKOK_TZ))
+        is_worker_already_active("https://dummy/v2/pipeline", "tok", BANGKOK_TZ.localize(datetime(2026, 11, 20, 10, 0)))
 
         stmt = mock_query.call_args[0][2][0]["stmt"]
         self.assertNotIn(self.DATE, stmt["sql"])
@@ -578,7 +574,7 @@ class TestMarketInactiveExitCode(unittest.TestCase):
         from collector import check_holiday_early_exit
 
         yesterday = datetime.now(BANGKOK_TZ).date() - timedelta(days=1)
-        stale_epoch = int(datetime(yesterday.year, yesterday.month, yesterday.day, 15, 0, tzinfo=BANGKOK_TZ).timestamp())
+        stale_epoch = int(BANGKOK_TZ.localize(datetime(yesterday.year, yesterday.month, yesterday.day, 15, 0)).timestamp())
 
         class FakeMarketData:
             def get_candlestick(self, symbol, interval="1m", limit=1):
@@ -704,7 +700,7 @@ class TestCheckpointMessageHonesty(unittest.TestCase):
     def _msg(self, stats=None, checkpoint="MORNING_OPEN", now=None, cdc=None):
         import collector as col
         bkk = col.BANGKOK_TZ
-        now = now or datetime(2026, 11, 20, 10, 30, 0, tzinfo=bkk)
+        now = now or bkk.localize(datetime(2026, 11, 20, 10, 30, 0))
         return col.build_checkpoint_message(checkpoint, "2026-11-20", now,
                                             stats or self._stats(), cdc_stats=cdc)
 
@@ -816,4 +812,466 @@ class TestPartialStateAndWatchdogReset(unittest.TestCase):
         healthy_after, elapsed_after = mgr.check_watchdog_health()
         self.assertTrue(healthy_after)
         self.assertLess(elapsed_after, 5.0)
+
+
+class TestFlushCoalescedBufferReliability(unittest.TestCase):
+    """Critical #1: flush_coalesced_buffer must not lose data or corrupt last_persisted_state on Turso failure."""
+
+    def _make_mgr(self):
+        return SettradeClientManager("app_id", "secret", "broker", "code", False)
+
+    @patch("collector.save_cdc_batch_to_turso")
+    def test_flush_failure_preserves_buffer_and_baseline_then_recovers(self, mock_save):
+        mgr = self._make_mgr()
+        prior_persisted = {
+            "symbol": "S50Z26",
+            "bid": 919.5,
+            "ask": 920.0,
+            "bid_vol": 50.0,
+            "ask_vol": 60.0,
+            "last": 919.8,
+            "volume": 900.0,
+            "captured_at_bkk": "2026-11-30 09:44:57",
+        }
+        mgr.last_persisted_state["S50Z26"] = dict(prior_persisted)
+
+        pending_fut = {
+            "symbol": "S50Z26",
+            "bid": 920.0,
+            "ask": 920.5,
+            "bid_vol": 100.0,
+            "ask_vol": 120.0,
+            "last": 920.2,
+            "volume": 1000.0,
+            "captured_at_bkk": "2026-11-30 09:45:00",
+        }
+        pending_opt = {
+            "symbol": "S50Z26C920",
+            "bid": 15.0,
+            "ask": 15.5,
+            "bid_vol": 20.0,
+            "ask_vol": 30.0,
+            "last": 15.2,
+            "volume": 200.0,
+            "captured_at_bkk": "2026-11-30 09:45:00",
+        }
+        mgr.coalesced_buffer["S50Z26"] = dict(pending_fut)
+        mgr.coalesced_buffer["S50Z26C920"] = dict(pending_opt)
+
+        # 1. Turso fails -> exception propagates, buffer & baseline are untouched
+        mock_save.side_effect = RuntimeError("Turso 503")
+        with self.assertRaises(RuntimeError):
+            mgr.flush_coalesced_buffer("https://db.turso.io/v2/pipeline", "tok")
+
+        self.assertIn("S50Z26", mgr.coalesced_buffer)
+        self.assertIn("S50Z26C920", mgr.coalesced_buffer)
+        self.assertEqual(mgr.last_persisted_state["S50Z26"], prior_persisted)
+        self.assertNotIn("S50Z26C920", mgr.last_persisted_state)
+        self.assertEqual(mgr.cdc_stats["flushes"], 0)
+        self.assertEqual(mgr.cdc_stats["rows_written"], 0)
+
+        # 2. Turso recovers -> retry flushes both rows, updates baseline, clears buffer
+        mock_save.side_effect = None
+        flushed = mgr.flush_coalesced_buffer("https://db.turso.io/v2/pipeline", "tok")
+        self.assertEqual(flushed, 2)
+        self.assertEqual(len(mgr.coalesced_buffer), 0)
+        self.assertEqual(mgr.last_persisted_state["S50Z26"]["bid"], 920.0)
+        self.assertEqual(mgr.last_persisted_state["S50Z26C920"]["last"], 15.2)
+        self.assertEqual(mgr.cdc_stats["flushes"], 1)
+        self.assertEqual(mgr.cdc_stats["rows_written"], 2)
+
+    @patch("collector.save_cdc_batch_to_turso")
+    def test_concurrent_tick_during_flush_is_not_lost(self, mock_save):
+        mgr = self._make_mgr()
+        t1 = {
+            "symbol": "S50Z26",
+            "bid": 920.0,
+            "ask": 920.5,
+            "bid_vol": 100.0,
+            "ask_vol": 100.0,
+            "last": 920.0,
+            "volume": 1000.0,
+            "captured_at_bkk": "2026-11-30 09:45:00",
+            "updated_at": 1000.0,
+        }
+        t_static = {
+            "symbol": "S50Z26H27",
+            "bid": 918.0,
+            "ask": 918.5,
+            "bid_vol": 10.0,
+            "ask_vol": 10.0,
+            "last": 918.0,
+            "volume": 50.0,
+            "captured_at_bkk": "2026-11-30 09:45:00",
+            "updated_at": 1000.0,
+        }
+        mgr.coalesced_buffer["S50Z26"] = t1
+        mgr.coalesced_buffer["S50Z26H27"] = t_static
+
+        t2 = {
+            "symbol": "S50Z26",
+            "bid": 921.0,
+            "ask": 921.5,
+            "bid_vol": 150.0,
+            "ask_vol": 150.0,
+            "last": 921.0,
+            "volume": 1200.0,
+            "captured_at_bkk": "2026-11-30 09:45:01",
+            "updated_at": 1001.0,
+        }
+
+        def simulate_concurrent_tick(*args, **kwargs):
+            # Simulate a new WebSocket tick arriving while Turso HTTP write is in flight
+            with mgr._cache_lock:
+                mgr.coalesced_buffer["S50Z26"] = t2
+
+        mock_save.side_effect = simulate_concurrent_tick
+        flushed1 = mgr.flush_coalesced_buffer("https://db.turso.io/v2/pipeline", "tok")
+        self.assertEqual(flushed1, 2)
+
+        # Unchanged symbol was cleared; concurrently updated symbol must still be in buffer!
+        self.assertNotIn("S50Z26H27", mgr.coalesced_buffer)
+        self.assertIn("S50Z26", mgr.coalesced_buffer)
+        self.assertEqual(mgr.coalesced_buffer["S50Z26"]["bid"], 921.0)
+        self.assertEqual(mgr.last_persisted_state["S50Z26"]["bid"], 920.0)
+
+        # Next flush persists t2
+        mock_save.side_effect = None
+        flushed2 = mgr.flush_coalesced_buffer("https://db.turso.io/v2/pipeline", "tok")
+        self.assertEqual(flushed2, 1)
+        self.assertEqual(len(mgr.coalesced_buffer), 0)
+        self.assertEqual(mgr.last_persisted_state["S50Z26"]["bid"], 921.0)
+
+    @patch("collector.save_cdc_batch_to_turso")
+    def test_in_place_mutation_during_flush_is_not_lost(self, mock_save):
+        mgr = self._make_mgr()
+        t1 = {
+            "symbol": "S50Z26",
+            "bid": 920.0,
+            "ask": 920.5,
+            "bid_vol": 100.0,
+            "ask_vol": 100.0,
+            "last": 920.0,
+            "volume": 1000.0,
+            "captured_at_bkk": "2026-11-30 09:45:00",
+        }
+        mgr.coalesced_buffer["S50Z26"] = t1
+
+        def simulate_inplace_rest_refresh(*args, **kwargs):
+            with mgr._cache_lock:
+                mgr.coalesced_buffer["S50Z26"]["last"] = 920.5
+                mgr.coalesced_buffer["S50Z26"]["volume"] = 1050.0
+
+        mock_save.side_effect = simulate_inplace_rest_refresh
+        flushed1 = mgr.flush_coalesced_buffer("https://db.turso.io/v2/pipeline", "tok")
+        self.assertEqual(flushed1, 1)
+        self.assertIn("S50Z26", mgr.coalesced_buffer)
+        self.assertEqual(mgr.coalesced_buffer["S50Z26"]["last"], 920.5)
+        self.assertEqual(mgr.last_persisted_state["S50Z26"]["last"], 920.0)
+
+
+class TestHighPriorityFixes(unittest.TestCase):
+    """Tests for Phase 2 High-priority fixes (#2-#6)."""
+
+    def test_checkpoint_notified_cache_and_ddl_dedup(self):
+        import collector as col
+
+        col._ensured_telegram_log_urls.clear()
+        notified_cache = set()
+        now_bkk = BANGKOK_TZ.localize(datetime(2026, 11, 20, 10, 15, 0))
+
+        with patch("collector.query_turso_pipeline") as mock_query, \
+             patch("collector.is_checkpoint_already_notified", return_value=True) as mock_notified:
+            mock_query.return_value = [{"type": "ok"}]
+
+            # First call: runs ensure_telegram_log_table DDL once and checks Turso once
+            res1 = col.check_and_send_checkpoints(
+                now_bkk, "https://db.turso.io/v2/pipeline", "tok",
+                "bot_tok", "chat_1", force_notify=False, notified_cache=notified_cache
+            )
+            self.assertFalse(res1)
+            self.assertEqual(mock_query.call_count, 1)
+            self.assertEqual(mock_notified.call_count, 1)
+            self.assertIn(("2026-11-20", "MORNING_OPEN"), notified_cache)
+
+            # Second call in same window: zero Turso DDL or checkpoint queries!
+            res2 = col.check_and_send_checkpoints(
+                now_bkk, "https://db.turso.io/v2/pipeline", "tok",
+                "bot_tok", "chat_1", force_notify=False, notified_cache=notified_cache
+            )
+            self.assertFalse(res2)
+            self.assertEqual(mock_query.call_count, 1)
+            self.assertEqual(mock_notified.call_count, 1)
+
+    def test_bar_age_minutes_no_lmt_skew_on_full_timestamp(self):
+        from collector import _bar_age_minutes
+
+        now_bkk = BANGKOK_TZ.localize(datetime(2026, 11, 20, 10, 30, 0))
+        age = _bar_age_minutes("2026-11-20 09:55:00", now_bkk)
+        self.assertIsNotNone(age)
+        self.assertAlmostEqual(age, 35.0, places=4)
+
+    def test_conn_lock_serializes_concurrent_auth_and_reconnect(self):
+        import threading
+        mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
+        self.assertIsNotNone(mgr._conn_lock)
+
+        active = 0
+        max_concurrent = 0
+        probe_lock = threading.Lock()
+
+        def fake_investor(**kwargs):
+            nonlocal active, max_concurrent
+            with probe_lock:
+                active += 1
+                max_concurrent = max(max_concurrent, active)
+            time.sleep(0.03)
+            with probe_lock:
+                active -= 1
+            inst = MagicMock()
+            inst.MarketData.return_value = MagicMock()
+            return inst
+
+        with patch("collector.Investor", side_effect=fake_investor):
+            t1 = threading.Thread(target=mgr.connect)
+            t2 = threading.Thread(target=mgr.handle_auth_failure)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+
+        self.assertEqual(max_concurrent, 1, "_conn_lock must prevent concurrent connect() races")
+
+    def test_on_bid_offer_preserves_open_interest(self):
+        mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
+        mgr.latest_market_state["S50Z26"] = {
+            "symbol": "S50Z26",
+            "bid": 920.0,
+            "ask": 920.5,
+            "bid_vol": 10.0,
+            "ask_vol": 20.0,
+            "last": 920.2,
+            "volume": 100.0,
+            "open_interest": 250000.0,
+            "captured_at_bkk": "2026-11-20 10:14:00",
+        }
+
+        tick_msg = {
+            "is_success": True,
+            "data": {
+                "symbol": "S50Z26",
+                "bid_price1": 920.1,
+                "ask_price1": 920.6,
+                "bid_volume1": 15,
+                "ask_volume1": 25,
+                "last": 920.2,
+                "total_volume": 105,
+            }
+        }
+        with patch("collector.datetime") as mock_dt:
+            mock_dt.now.return_value = BANGKOK_TZ.localize(datetime(2026, 11, 20, 10, 15, 0))
+            mock_dt.strftime = datetime.strftime
+            mgr.on_bid_offer(tick_msg)
+
+        self.assertEqual(mgr.latest_market_state["S50Z26"]["open_interest"], 250000.0)
+        self.assertEqual(mgr.coalesced_buffer["S50Z26"]["open_interest"], 250000.0)
+
+    def test_run_single_snapshot_stops_realtime_on_error(self):
+        from collector import run_single_snapshot
+
+        mgr = SettradeClientManager("app_id", "secret", "broker", "code", True)
+        mgr.connect = MagicMock()
+        mgr.subscribe_symbols = MagicMock()
+        mgr.stop_all_realtime = MagicMock()
+        mgr.market_data = MagicMock()
+
+        with patch("collector.collect_and_save_snapshot", side_effect=RuntimeError("boom")), \
+             patch("collector.pytime.sleep"):
+            with self.assertRaises(RuntimeError):
+                run_single_snapshot(mgr, "https://db.turso.io/v2/pipeline", "tok", "", "", 4, 5.0, force=True)
+
+        mgr.stop_all_realtime.assert_called_once()
+
+
+class TestMediumPriorityFixes(unittest.TestCase):
+    """Tests for Phase 3 Medium-priority fixes (#7-#12)."""
+
+    def test_extract_derivatives_data_preserves_zero_oi_and_bid_ask_vol(self):
+        from collector import extract_derivatives_data, fetch_option_quote_task
+
+        raw = {
+            "bid": 0.0,
+            "ask": 0.5,
+            "bid_volume1": 12,
+            "ask_volume1": 34,
+            "last": 0.2,
+            "total_volume": 100,
+            "open_interest": 0,
+        }
+        fields = extract_derivatives_data(raw)
+        self.assertEqual(fields["bid"], 0.0)
+        self.assertEqual(fields["bid_vol"], 12.0)
+        self.assertEqual(fields["ask_vol"], 34.0)
+        self.assertEqual(fields["open_interest"], 0.0)
+
+        fake_md = MagicMock()
+        fake_md.get_quote_symbol.return_value = raw
+        row = fetch_option_quote_task(fake_md, "S50Z26C950", "Z26", 950.0, "C", "2026-11-20 10:15:00")
+        self.assertEqual(row["bid_vol"], 12.0)
+        self.assertEqual(row["ask_vol"], 34.0)
+        self.assertEqual(row["open_interest"], 0.0)
+
+    def test_is_worker_already_active_skew_and_once_distinction(self):
+        from collector import is_worker_already_active
+
+        now_bkk = BANGKOK_TZ.localize(datetime(2026, 11, 20, 10, 0, 0))
+
+        # Single timestamp (--once) must NOT block --session
+        once_res = [{"type": "ok", "response": {"result": {
+            "cols": [{"name": "captured_at_bkk"}],
+            "rows": [[{"type": "text", "value": "2026-11-20 09:59:30"}]],
+        }}}]
+        with patch("collector.query_turso_pipeline", return_value=once_res):
+            self.assertFalse(is_worker_already_active("https://db.turso.io/v2/pipeline", "tok", now_bkk))
+
+        # Two recent timestamps with slight negative clock skew (-10s) MUST block
+        session_res = [{"type": "ok", "response": {"result": {
+            "cols": [{"name": "captured_at_bkk"}],
+            "rows": [
+                [{"type": "text", "value": "2026-11-20 10:00:10"}],
+                [{"type": "text", "value": "2026-11-20 09:59:55"}],
+            ],
+        }}}]
+        with patch("collector.query_turso_pipeline", return_value=session_res):
+            self.assertTrue(is_worker_already_active("https://db.turso.io/v2/pipeline", "tok", now_bkk))
+
+    def test_check_holiday_early_exit_returns_false_on_api_outage(self):
+        from collector import check_holiday_early_exit
+
+        now_bkk = BANGKOK_TZ.localize(datetime(2026, 11, 20, 9, 55, 0))
+        bad_md = MagicMock()
+        bad_md.get_candlestick.side_effect = RuntimeError("Settrade 503")
+        self.assertFalse(check_holiday_early_exit(bad_md, "Z26", now_bkk))
+
+        good_md = MagicMock()
+        good_md.get_candlestick.return_value = {"time": [int(now_bkk.timestamp())], "close": [920.0]}
+        self.assertTrue(check_holiday_early_exit(good_md, "Z26", now_bkk))
+
+    def test_schema_ddl_includes_tick_errors_and_logs_unexpected_errors(self):
+        from collector import DDL_STATEMENTS, ensure_database_schema
+
+        self.assertTrue(any("intraday_tick_errors" in ddl for ddl in DDL_STATEMENTS))
+
+        with patch("collector.query_turso_pipeline", side_effect=RuntimeError("duplicate column name: bid_vol")):
+            # Should not warn on duplicate column
+            ensure_database_schema("https://db.turso.io/v2/pipeline", "tok")
+
+        with patch("collector.query_turso_pipeline", side_effect=RuntimeError("HTTP 500 internal error")):
+            with self.assertLogs("tfex_collector", level="WARNING") as logs:
+                ensure_database_schema("https://db.turso.io/v2/pipeline", "tok")
+            self.assertIn("HTTP 500 internal error", " ".join(logs.output))
+
+    @patch("collector.save_cdc_batch_to_turso")
+    def test_unparseable_option_symbol_skipped_consistently(self, mock_save):
+        mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
+        bad_opt = {
+            "symbol": "S50Z26C_WEIRD",
+            "bid": 10.0,
+            "ask": 10.5,
+            "last": 10.2,
+            "captured_at_bkk": "2026-11-20 10:00:00",
+        }
+        mgr.coalesced_buffer["S50Z26C_WEIRD"] = dict(bad_opt)
+        mgr.latest_market_state["S50Z26C_WEIRD"] = dict(bad_opt)
+
+        mgr.flush_coalesced_buffer("https://db.turso.io/v2/pipeline", "tok")
+        _, _, fut_rows, opt_rows = mock_save.call_args[0]
+        self.assertEqual(len(fut_rows), 0)
+        self.assertEqual(len(opt_rows), 0)
+
+        fut_c, opt_c = mgr.capture_baseline_snapshot("https://db.turso.io/v2/pipeline", "tok", "10:00")
+        self.assertEqual(fut_c, 0)
+        self.assertEqual(opt_c, 0)
+
+
+class TestLowPriorityFixes(unittest.TestCase):
+    """Regression tests for Phase 4 low-priority hygiene & tfex-common alignment fixes."""
+
+    def test_rows_from_result_uses_parse_result_without_silent_coercion(self):
+        from collector import _rows_from_result
+
+        ok_item = {
+            "type": "ok",
+            "response": {
+                "result": {
+                    "cols": [{"name": "cnt"}, {"name": "price"}, {"name": "label"}],
+                    "rows": [[
+                        {"type": "integer", "value": "42"},
+                        {"type": "float", "value": "915.25"},
+                        {"type": "null"},
+                    ]],
+                }
+            },
+        }
+        rows = _rows_from_result(ok_item)
+        self.assertEqual(rows, [{"cnt": 42, "price": 915.25, "label": None}])
+
+        bad_int_item = {
+            "type": "ok",
+            "response": {
+                "result": {
+                    "cols": [{"name": "cnt"}],
+                    "rows": [[{"type": "integer", "value": "not-an-int"}]],
+                }
+            },
+        }
+        with self.assertRaises(ValueError):
+            _rows_from_result(bad_int_item)
+
+    def test_run_clean_db_uses_execute_pipeline_with_close(self):
+        from collector import run_clean_db
+
+        pre_res = [
+            {"type": "ok", "response": {"result": {"cols": [{"name": "cnt"}], "rows": [[{"type": "integer", "value": "10"}]]}}},
+            {"type": "ok", "response": {"result": {"cols": [{"name": "cnt"}], "rows": [[{"type": "integer", "value": "5"}]]}}},
+            {"type": "ok", "response": {"result": {"cols": [{"name": "cnt"}], "rows": [[{"type": "integer", "value": "2"}]]}}},
+        ]
+        clean_res = [{"type": "ok"}] * 5 + [
+            {"type": "ok", "response": {"result": {"cols": [{"name": "COUNT(*)"}], "rows": [[{"type": "integer", "value": "0"}]]}}},
+            {"type": "ok", "response": {"result": {"cols": [{"name": "COUNT(*)"}], "rows": [[{"type": "integer", "value": "0"}]]}}},
+            {"type": "ok", "response": {"result": {"cols": [{"name": "COUNT(*)"}], "rows": [[{"type": "integer", "value": "0"}]]}}},
+        ]
+
+        with patch("collector.execute_pipeline", side_effect=[pre_res, clean_res]) as mock_exec:
+            with self.assertRaises(SystemExit) as cm:
+                run_clean_db("https://db.turso.io/v2/pipeline", "tok")
+            self.assertEqual(cm.exception.code, 0)
+
+        self.assertEqual(mock_exec.call_count, 2)
+        second_reqs = mock_exec.call_args_list[1].kwargs["requests_list"]
+        self.assertEqual(second_reqs[-1], {"type": "close"})
+
+    def test_send_critical_error_alert_sanitizes_and_escapes(self):
+        import collector
+
+        with patch.object(collector, "_last_critical_alert_time", 0.0), \
+             patch("collector.send_telegram_message", return_value=True) as mock_send:
+            ok = collector.send_critical_error_alert(
+                "123:abc",
+                "42",
+                "Turso <Failure>",
+                "ConnectionError https://api.telegram.org/bot123456:SECRET_TOKEN/sendMessage failed <bad>",
+                cooldown_seconds=0,
+            )
+        self.assertTrue(ok)
+        sent_text = mock_send.call_args[0][2]
+        self.assertNotIn("SECRET_TOKEN", sent_text)
+        self.assertNotIn("https://api.telegram.org", sent_text)
+        self.assertIn("&lt;Failure&gt;", sent_text)
+        self.assertIn("&lt;bad&gt;", sent_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
 
