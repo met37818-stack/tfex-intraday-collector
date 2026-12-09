@@ -262,25 +262,31 @@ class TestCDCCollector(unittest.TestCase):
             "error_count": 0
         }
 
-        # 1. 100% (165/165 bars) -> 🟢 เก็บข้อมูลรอบเช้าครบถ้วน
-        stats_100 = dict(base_stats, morning_bars=165)
+        # 1. 100% (166/166 bars) -> 🟢 เก็บข้อมูลรอบเช้าครบถ้วน & 166/166 · 100%
+        stats_100 = dict(base_stats, morning_bars=166)
         msg_100 = build_checkpoint_message("MIDDAY_CLOSE", "2026-11-20", now_bkk, stats_100)
         self.assertIn("🟢 เก็บข้อมูลรอบเช้าครบถ้วน", msg_100)
+        self.assertIn("เช้า 166/166 · 100%", msg_100)
 
-        # 2. 99.4% (164/165 bars) -> 🟢 เก็บข้อมูลรอบเช้าครบถ้วน (>= 99%)
-        stats_99 = dict(base_stats, morning_bars=164)
+        # 1b. Clamped to 100% when extra ticks push morning_bars > 166
+        stats_over = dict(base_stats, morning_bars=168)
+        msg_over = build_checkpoint_message("MIDDAY_CLOSE", "2026-11-20", now_bkk, stats_over)
+        self.assertIn("เช้า 168/166 · 100%", msg_over)
+
+        # 2. 99.4% (165/166 bars) -> 🟢 เก็บข้อมูลรอบเช้าครบถ้วน (>= 99%)
+        stats_99 = dict(base_stats, morning_bars=165)
         msg_99 = build_checkpoint_message("MIDDAY_CLOSE", "2026-11-20", now_bkk, stats_99)
         self.assertIn("🟢 เก็บข้อมูลรอบเช้าครบถ้วน", msg_99)
 
-        # 3. 98.8% (163/165 bars) -> 🟡 เก็บข้อมูลรอบเช้าได้บางส่วน (163/165 นาที)
-        stats_98 = dict(base_stats, morning_bars=163)
+        # 3. 98.8% (164/166 bars) -> 🟡 เก็บข้อมูลรอบเช้าได้บางส่วน (164/166 นาที)
+        stats_98 = dict(base_stats, morning_bars=164)
         msg_98 = build_checkpoint_message("MIDDAY_CLOSE", "2026-11-20", now_bkk, stats_98)
-        self.assertIn("🟡 เก็บข้อมูลรอบเช้าได้บางส่วน (163/165 นาที)", msg_98)
+        self.assertIn("🟡 เก็บข้อมูลรอบเช้าได้บางส่วน (164/166 นาที)", msg_98)
 
-        # 4. 90.9% (150/165 bars) -> 🟡 เก็บข้อมูลรอบเช้าได้บางส่วน (150/165 นาที)
+        # 4. 90.4% (150/166 bars) -> 🟡 เก็บข้อมูลรอบเช้าได้บางส่วน (150/166 นาที)
         stats_90 = dict(base_stats, morning_bars=150)
         msg_90 = build_checkpoint_message("MIDDAY_CLOSE", "2026-11-20", now_bkk, stats_90)
-        self.assertIn("🟡 เก็บข้อมูลรอบเช้าได้บางส่วน (150/165 นาที)", msg_90)
+        self.assertIn("🟡 เก็บข้อมูลรอบเช้าได้บางส่วน (150/166 นาที)", msg_90)
 
     def test_on_bid_offer_preserves_last_and_volume(self):
         mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
@@ -389,14 +395,14 @@ class TestCDCCollector(unittest.TestCase):
         base_stats = {
             "spot_last": 925.3,
             "spot_vol": 1000000.0,
-            "fut_count": 355,
+            "fut_count": 357,
             "fut_symbol": "S50Z26",
             "fut_last": 926.0,
             "fut_oi": 500000.0,
             "opt_count": 5000,
             "opt_syms": 120,
-            "morning_bars": 165,
-            "afternoon_bars": 190,
+            "morning_bars": 166,
+            "afternoon_bars": 191,
             "min_ts": "09:45:00",
             "max_ts": "16:55:00",
             "db_size_str": "15.0 MB",
@@ -404,26 +410,31 @@ class TestCDCCollector(unittest.TestCase):
             "error_count": 0
         }
 
-        # 1. 355/355 bars (100%) -> 🟢 เก็บข้อมูลครบทั้งวัน
-        stats_355 = dict(base_stats, spot_count=355)
-        msg_355 = build_checkpoint_message("EVENING_CLOSE", "2026-11-20", now_bkk, stats_355)
-        self.assertIn("🟢 เก็บข้อมูลครบทั้งวัน", msg_355)
-        self.assertIn("<b>355</b>/355 นาที (100.0%)", msg_355)
+        # 1. 357/357 bars (100.0%) -> 🟢 เก็บข้อมูลครบทั้งวัน
+        stats_357 = dict(base_stats, spot_count=357)
+        msg_357 = build_checkpoint_message("EVENING_CLOSE", "2026-11-20", now_bkk, stats_357)
+        self.assertIn("🟢 เก็บข้อมูลครบทั้งวัน", msg_357)
+        self.assertIn("<b>357</b>/357 นาที (100.0%)", msg_357)
 
-        # 2. 352/355 bars (99.2%) -> 🟢 เก็บข้อมูลครบทั้งวัน
-        stats_352 = dict(base_stats, spot_count=352)
-        msg_352 = build_checkpoint_message("EVENING_CLOSE", "2026-11-20", now_bkk, stats_352)
-        self.assertIn("🟢 เก็บข้อมูลครบทั้งวัน", msg_352)
+        # 1b. Clamped to 100.0% when extra ticks push spot_count > 357
+        stats_over = dict(base_stats, spot_count=360)
+        msg_over = build_checkpoint_message("EVENING_CLOSE", "2026-11-20", now_bkk, stats_over)
+        self.assertIn("<b>360</b>/357 นาที (100.0%)", msg_over)
 
-        # 3. 320/355 bars (90.1%) -> 🟡 เก็บข้อมูลได้บางส่วน (320/355 นาที)
-        stats_320 = dict(base_stats, spot_count=320)
-        msg_320 = build_checkpoint_message("EVENING_CLOSE", "2026-11-20", now_bkk, stats_320)
-        self.assertIn("🟡 เก็บข้อมูลได้บางส่วน (320/355 นาที)", msg_320)
+        # 2. 354/357 bars (99.2%) -> 🟢 เก็บข้อมูลครบทั้งวัน
+        stats_354 = dict(base_stats, spot_count=354)
+        msg_354 = build_checkpoint_message("EVENING_CLOSE", "2026-11-20", now_bkk, stats_354)
+        self.assertIn("🟢 เก็บข้อมูลครบทั้งวัน", msg_354)
 
-        # 4. 300/355 bars (84.5%) -> 🚨 เก็บข้อมูลไม่ครบ (300/355 นาที)
+        # 3. 322/357 bars (90.2%) -> 🟡 เก็บข้อมูลได้บางส่วน (322/357 นาที)
+        stats_322 = dict(base_stats, spot_count=322)
+        msg_322 = build_checkpoint_message("EVENING_CLOSE", "2026-11-20", now_bkk, stats_322)
+        self.assertIn("🟡 เก็บข้อมูลได้บางส่วน (322/357 นาที)", msg_322)
+
+        # 4. 300/357 bars (84.0%) -> 🚨 เก็บข้อมูลไม่ครบ (300/357 นาที)
         stats_300 = dict(base_stats, spot_count=300)
         msg_300 = build_checkpoint_message("EVENING_CLOSE", "2026-11-20", now_bkk, stats_300)
-        self.assertIn("🚨 เก็บข้อมูลไม่ครบ (300/355 นาที)", msg_300)
+        self.assertIn("🚨 เก็บข้อมูลไม่ครบ (300/357 นาที)", msg_300)
 
     def test_get_penultimate_business_day_with_holidays(self):
         # In Dec 2026: Dec 31 is holiday. Business days end on Dec 30 (last) and Dec 29 (penultimate).
@@ -510,6 +521,47 @@ class TestSqlParameterisation(unittest.TestCase):
                 continue
             self.assertIn("?", stmt["sql"])
             self.assertTrue(stmt.get("args"), f"no bound args for: {stmt['sql'][:60]}")
+
+    @patch("collector.query_turso_pipeline")
+    def test_stat_queries_fetch_latest_positive_oi(self, mock_query):
+        from collector import query_turso_intraday_stats
+
+        def _ok(cols, rows):
+            return {
+                "type": "ok",
+                "response": {
+                    "result": {
+                        "cols": [{"name": c} for c in cols],
+                        "rows": [[{"type": "null"} if v is None else {"type": "text" if isinstance(v, str) else "float", "value": str(v)} for v in r] for r in rows],
+                    }
+                },
+            }
+
+        # Index 3 (latest front futures) has open_interest=None; index 10 has latest positive OI.
+        mock_query.return_value = [
+            _ok(["spot_count", "min_ts", "max_ts"], [[15, "2026-11-20 09:45:00", "2026-11-20 10:00:00"]]),
+            _ok(["last", "volume", "value", "captured_at_bkk"], [[992.28, 1000.0, 2000.0, "2026-11-20 10:00:00"]]),
+            _ok(["fut_count", "fut_syms"], [[15, 1]]),
+            _ok(["symbol", "last", "bid", "ask", "volume", "open_interest", "captured_at_bkk"],
+                [["S50Z26", 992.20, 992.10, 992.30, 500.0, None, "2026-11-20 10:00:00"]]),
+            _ok(["opt_count", "opt_syms"], [[100, 10]]),
+            _ok(["morning_bars", "min_morning", "max_morning"], [[15, "2026-11-20 09:45:00", "2026-11-20 10:00:00"]]),
+            _ok(["afternoon_bars", "min_afternoon", "max_afternoon"], [[0, None, None]]),
+            _ok(["page_count"], [[1000]]),
+            _ok(["page_size"], [[4096]]),
+            _ok(["err_count"], [[0]]),
+            _ok(["open_interest"], [[476505.0]]),
+        ]
+
+        stats = query_turso_intraday_stats("https://dummy/v2/pipeline", "tok", self.DATE)
+        self.assertEqual(stats["fut_oi"], 476505.0)
+
+        stmts = [r["stmt"] for r in mock_query.call_args[0][2] if r["type"] == "execute"]
+        oi_stmt = stmts[10]
+        self.assertIn("open_interest IS NOT NULL AND open_interest > 0", oi_stmt["sql"])
+        self.assertIn("ORDER BY captured_at_bkk DESC LIMIT 1", oi_stmt["sql"])
+        self.assertEqual(oi_stmt["args"][0]["value"], "S50Z26")
+        self.assertEqual(oi_stmt["args"][1]["value"], f"{self.DATE}%")
 
     @patch("collector.query_turso_pipeline")
     def test_intraday_data_check_binds_date(self, mock_query):
@@ -729,23 +781,23 @@ class TestCheckpointMessageHonesty(unittest.TestCase):
         self.assertIn("Futures ยังไม่เข้า", msg)
 
     def test_close_report_keeps_the_daily_ratio_line(self):
-        msg = self._msg(stats=self._stats(spot_count=355, morning_bars=165,
-                                          afternoon_bars=190, min_ts="09:45:00",
+        msg = self._msg(stats=self._stats(spot_count=357, morning_bars=166,
+                                          afternoon_bars=191, min_ts="09:45:00",
                                           max_ts="16:55:00"), checkpoint="EVENING_CLOSE")
-        self.assertIn("/355 นาที (100.0%)", msg)
+        self.assertIn("/357 นาที (100.0%)", msg)
         self.assertIn("🟢 เก็บข้อมูลครบทั้งวัน", msg)
 
     def test_message_stays_compact(self):
         """Regression guard: keep the plain-Thai message compact."""
-        close = self._msg(stats=self._stats(spot_count=355, morning_bars=165,
-                                            afternoon_bars=190, min_ts="09:45:00",
+        close = self._msg(stats=self._stats(spot_count=357, morning_bars=166,
+                                            afternoon_bars=191, min_ts="09:45:00",
                                             max_ts="16:55:00"), checkpoint="EVENING_CLOSE")
         self.assertLessEqual(len(close), 600)
         self.assertLessEqual(len(self._msg()), 600)
 
     def test_span_shows_only_the_clock(self):
-        msg = self._msg(stats=self._stats(spot_count=355, morning_bars=165,
-                                          afternoon_bars=190, min_ts="2026-11-20 09:45:00",
+        msg = self._msg(stats=self._stats(spot_count=357, morning_bars=166,
+                                          afternoon_bars=191, min_ts="2026-11-20 09:45:00",
                                           max_ts="2026-11-20 16:55:00"),
                         checkpoint="EVENING_CLOSE")
         self.assertIn("09:45–16:55", msg)

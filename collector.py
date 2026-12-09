@@ -820,6 +820,10 @@ LIMIT 1;""", [like_prefix, front_fut_arg, front_fut_arg]),
         ("PRAGMA page_size;", []),
         # 9. tick errors count
         ("SELECT COUNT(*) as err_count FROM intraday_tick_errors WHERE trade_date = ?;", [date_arg]),
+        # 10. latest non-null positive OI for front futures today
+        ("SELECT open_interest FROM futures_snapshots "
+         "WHERE symbol = ? AND captured_at_bkk LIKE ? AND open_interest IS NOT NULL AND open_interest > 0 "
+         "ORDER BY captured_at_bkk DESC LIMIT 1;", [front_fut_arg, like_prefix]),
     ]
 
     reqs = [
@@ -861,7 +865,8 @@ LIMIT 1;""", [like_prefix, front_fut_arg, front_fut_arg]),
     stats["fut_last"] = r3.get("last")
     stats["fut_bid"] = r3.get("bid")
     stats["fut_ask"] = r3.get("ask")
-    stats["fut_oi"] = r3.get("open_interest") or 0.0
+    r10 = get_first_row(10)
+    stats["fut_oi"] = r10.get("open_interest") or r3.get("open_interest") or 0.0
 
     # If last traded price is None in r3, fall back to mid-price if bid and ask exist
     if stats["fut_last"] is None and stats.get("fut_bid") is not None and stats.get("fut_ask") is not None:
@@ -975,6 +980,11 @@ def _short_thai_date(iso_date) -> str:
     return f"{dt.day} {thai_months[dt.month - 1]}"
 
 
+MORNING_EXPECTED_BARS = 166   # 09:45-12:30 inclusive
+AFTERNOON_EXPECTED_BARS = 191 # 13:45-16:55 inclusive
+FULL_DAY_EXPECTED_BARS = MORNING_EXPECTED_BARS + AFTERNOON_EXPECTED_BARS  # 357
+
+
 def build_checkpoint_message(
     checkpoint: str,
     trade_date: str,
@@ -1026,23 +1036,23 @@ def build_checkpoint_message(
         issues.append(f"พบ error {error_count} ครั้ง")
 
     if checkpoint == "MIDDAY_CLOSE":
-        m_pct = (morning_bars / 165.0) * 100.0 if morning_bars else 0.0
+        m_pct = min(100.0, (morning_bars / float(MORNING_EXPECTED_BARS)) * 100.0) if morning_bars else 0.0
         if issues:
             status_line = f"🔴 ผิดปกติ: {' · '.join(issues)}"
         elif m_pct >= 99.0:
             status_line = "🟢 เก็บข้อมูลรอบเช้าครบถ้วน"
         else:
-            status_line = f"🟡 เก็บข้อมูลรอบเช้าได้บางส่วน ({morning_bars}/165 นาที)"
+            status_line = f"🟡 เก็บข้อมูลรอบเช้าได้บางส่วน ({morning_bars}/{MORNING_EXPECTED_BARS} นาที)"
     elif checkpoint == "EVENING_CLOSE":
-        pct = (spot_count / 355.0) * 100.0 if spot_count else 0.0
+        pct = min(100.0, (spot_count / float(FULL_DAY_EXPECTED_BARS)) * 100.0) if spot_count else 0.0
         if issues:
             status_line = f"🔴 ผิดปกติ: {' · '.join(issues)}"
         elif pct >= 99.0:
             status_line = "🟢 เก็บข้อมูลครบทั้งวัน"
         elif pct >= 90.0:
-            status_line = f"🟡 เก็บข้อมูลได้บางส่วน ({spot_count}/355 นาที)"
+            status_line = f"🟡 เก็บข้อมูลได้บางส่วน ({spot_count}/{FULL_DAY_EXPECTED_BARS} นาที)"
         else:
-            status_line = f"🚨 เก็บข้อมูลไม่ครบ ({spot_count}/355 นาที)"
+            status_line = f"🚨 เก็บข้อมูลไม่ครบ ({spot_count}/{FULL_DAY_EXPECTED_BARS} นาที)"
     else:
         if issues:
             status_line = f"🔴 ผิดปกติ: {' · '.join(issues)}"
@@ -1068,11 +1078,11 @@ def build_checkpoint_message(
     # ---- ความครบถ้วนของเวลา
     span = f"{_hhmm(min_ts)}–{_hhmm(max_ts)}"
     if is_close_report:
-        close_pct = (spot_count / 355.0) * 100.0 if spot_count else 0.0
-        bars_txt = f"<b>{spot_count}</b>/355 นาที ({close_pct:.1f}%) · {span}"
+        close_pct = min(100.0, (spot_count / float(FULL_DAY_EXPECTED_BARS)) * 100.0) if spot_count else 0.0
+        bars_txt = f"<b>{spot_count}</b>/{FULL_DAY_EXPECTED_BARS} นาที ({close_pct:.1f}%) · {span}"
         if checkpoint == "MIDDAY_CLOSE":
-            m_pct = (morning_bars / 165.0) * 100.0 if morning_bars else 0.0
-            bars_txt += f" (เช้า {morning_bars}/165 · {m_pct:.0f}%)"
+            m_pct = min(100.0, (morning_bars / float(MORNING_EXPECTED_BARS)) * 100.0) if morning_bars else 0.0
+            bars_txt += f" (เช้า {morning_bars}/{MORNING_EXPECTED_BARS} · {m_pct:.0f}%)"
         else:
             bars_txt += f" (เช้า {morning_bars} · บ่าย {afternoon_bars})"
     else:
