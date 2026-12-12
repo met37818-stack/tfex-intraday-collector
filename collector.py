@@ -399,7 +399,16 @@ CREATE TABLE IF NOT EXISTS intraday_tick_errors (
 );
 """
 
-DDL_STATEMENTS: List[str] = [ddl_spot, ddl_futures, ddl_options, ddl_telegram_log, ddl_tick_errors]
+DDL_INDEXES: List[str] = [
+    "CREATE INDEX IF NOT EXISTS idx_spot_snapshots_captured ON spot_snapshots(captured_at_bkk);",
+    "CREATE INDEX IF NOT EXISTS idx_spot_snapshots_sym_captured ON spot_snapshots(symbol, captured_at_bkk);",
+    "CREATE INDEX IF NOT EXISTS idx_futures_snapshots_captured ON futures_snapshots(captured_at_bkk);",
+    "CREATE INDEX IF NOT EXISTS idx_futures_snapshots_sym_captured ON futures_snapshots(symbol, captured_at_bkk);",
+    "CREATE INDEX IF NOT EXISTS idx_options_snapshots_captured ON options_snapshots(captured_at_bkk);",
+    "CREATE INDEX IF NOT EXISTS idx_options_snapshots_sym_captured ON options_snapshots(symbol, captured_at_bkk);",
+]
+
+DDL_STATEMENTS: List[str] = [ddl_spot, ddl_futures, ddl_options, ddl_telegram_log, ddl_tick_errors, *DDL_INDEXES]
 
 
 def build_turso_pipeline_payload(
@@ -683,10 +692,17 @@ def record_telegram_notification(
         logger.error(f"Failed to record checkpoint {checkpoint} into intraday_telegram_log: {e}")
 
 
+def _day_range_bounds(trade_date: str) -> Tuple[str, str]:
+    """Return half-open [start, end) ISO bounds for a YYYY-MM-DD trade_date."""
+    dt = datetime.strptime(trade_date, "%Y-%m-%d")
+    return trade_date, (dt + timedelta(days=1)).strftime("%Y-%m-%d")
+
+
 def has_intraday_data_for_date(pipeline_url: str, auth_token: str, trade_date: str) -> bool:
-    sql = "SELECT COUNT(*) as cnt FROM spot_snapshots WHERE captured_at_bkk LIKE ?;"
+    day_start, day_end = _day_range_bounds(trade_date)
+    sql = "SELECT COUNT(*) as cnt FROM spot_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ?;"
     reqs = [
-        {"type": "execute", "stmt": {"sql": sql, "args": [to_turso_arg(f"{trade_date}%")]}},
+        {"type": "execute", "stmt": {"sql": sql, "args": [to_turso_arg(day_start), to_turso_arg(day_end)]}},
         {"type": "close"}
     ]
     try:
@@ -707,15 +723,16 @@ def is_worker_already_active(pipeline_url: str, auth_token: str, now_bkk: dateti
     and allows up to 30s of negative clock skew between runners.
     """
     today_str = now_bkk.strftime("%Y-%m-%d")
+    tomorrow_str = (now_bkk + timedelta(days=1)).strftime("%Y-%m-%d")
     sql = """
     SELECT DISTINCT captured_at_bkk
     FROM futures_snapshots
-    WHERE captured_at_bkk LIKE ?
+    WHERE captured_at_bkk >= ? AND captured_at_bkk < ?
     ORDER BY captured_at_bkk DESC
     LIMIT 2;
     """
     reqs = [
-        {"type": "execute", "stmt": {"sql": sql, "args": [to_turso_arg(f"{today_str}%")]}},
+        {"type": "execute", "stmt": {"sql": sql, "args": [to_turso_arg(today_str), to_turso_arg(tomorrow_str)]}},
         {"type": "close"}
     ]
     try:
@@ -749,7 +766,7 @@ def is_worker_already_active(pipeline_url: str, auth_token: str, now_bkk: dateti
 
 
 def get_latest_turso_trade_date(pipeline_url: str, auth_token: str) -> Optional[str]:
-    sql = "SELECT MAX(SUBSTR(captured_at_bkk, 1, 10)) as latest_dt FROM spot_snapshots;"
+    sql = "SELECT SUBSTR(MAX(captured_at_bkk), 1, 10) as latest_dt FROM spot_snapshots;"
     reqs = [
         {"type": "execute", "stmt": {"sql": sql}},
         {"type": "close"}
@@ -773,7 +790,9 @@ def query_turso_intraday_stats(pipeline_url: str, auth_token: str, trade_date: s
     cand_fut, front_opt, _ = resolve_active_series_candidates(dt)
     front_fut_symbol = f"S50{front_opt}"
 
-    like_prefix = to_turso_arg(f"{trade_date}%")
+    day_start_str, day_end_str = _day_range_bounds(trade_date)
+    day_start = to_turso_arg(day_start_str)
+    day_end = to_turso_arg(day_end_str)
     morning_from = to_turso_arg(f"{trade_date} 09:45:00")
     morning_to = to_turso_arg(f"{trade_date} 12:30:05")
     afternoon_from = to_turso_arg(f"{trade_date} 13:45:00")
@@ -787,25 +806,25 @@ def query_turso_intraday_stats(pipeline_url: str, auth_token: str, trade_date: s
     sql_queries: List[Tuple[str, List[Dict[str, Any]]]] = [
         # 0. spot stats
         ("SELECT COUNT(*) as spot_count, MIN(captured_at_bkk) as min_ts, MAX(captured_at_bkk) as max_ts "
-         "FROM spot_snapshots WHERE captured_at_bkk LIKE ?;", [like_prefix]),
+         "FROM spot_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ?;", [day_start, day_end]),
         # 1. latest spot
         ("SELECT last, volume, value, captured_at_bkk FROM spot_snapshots "
-         "WHERE captured_at_bkk LIKE ? ORDER BY captured_at_bkk DESC LIMIT 1;", [like_prefix]),
+         "WHERE captured_at_bkk >= ? AND captured_at_bkk < ? ORDER BY captured_at_bkk DESC LIMIT 1;", [day_start, day_end]),
         # 2. futures stats
         ("SELECT COUNT(*) as fut_count, COUNT(DISTINCT symbol) as fut_syms FROM futures_snapshots "
-         "WHERE captured_at_bkk LIKE ?;", [like_prefix]),
+         "WHERE captured_at_bkk >= ? AND captured_at_bkk < ?;", [day_start, day_end]),
         # 3. latest front futures (front quarter series first, then any valid last price)
         ("""SELECT symbol, last, bid, ask, volume, open_interest, captured_at_bkk
 FROM futures_snapshots
-WHERE captured_at_bkk LIKE ?
+WHERE captured_at_bkk >= ? AND captured_at_bkk < ?
 ORDER BY (CASE WHEN symbol = ? AND last IS NOT NULL AND last > 0 THEN 3
                WHEN symbol = ? THEN 2
                WHEN last IS NOT NULL AND last > 0 THEN 1 ELSE 0 END) DESC,
          captured_at_bkk DESC
-LIMIT 1;""", [like_prefix, front_fut_arg, front_fut_arg]),
+LIMIT 1;""", [day_start, day_end, front_fut_arg, front_fut_arg]),
         # 4. options stats
         ("SELECT COUNT(*) as opt_count, COUNT(DISTINCT symbol) as opt_syms FROM options_snapshots "
-         "WHERE captured_at_bkk LIKE ?;", [like_prefix]),
+         "WHERE captured_at_bkk >= ? AND captured_at_bkk < ?;", [day_start, day_end]),
         # 5. morning bars
         ("SELECT COUNT(*) as morning_bars, MIN(captured_at_bkk) as min_morning, MAX(captured_at_bkk) as max_morning "
          "FROM spot_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk <= ?;",
@@ -822,8 +841,8 @@ LIMIT 1;""", [like_prefix, front_fut_arg, front_fut_arg]),
         ("SELECT COUNT(*) as err_count FROM intraday_tick_errors WHERE trade_date = ?;", [date_arg]),
         # 10. latest non-null positive OI for front futures today
         ("SELECT open_interest FROM futures_snapshots "
-         "WHERE symbol = ? AND captured_at_bkk LIKE ? AND open_interest IS NOT NULL AND open_interest > 0 "
-         "ORDER BY captured_at_bkk DESC LIMIT 1;", [front_fut_arg, like_prefix]),
+         "WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ? AND open_interest IS NOT NULL AND open_interest > 0 "
+         "ORDER BY captured_at_bkk DESC LIMIT 1;", [front_fut_arg, day_start, day_end]),
     ]
 
     reqs = [

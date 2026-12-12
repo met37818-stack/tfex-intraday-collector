@@ -561,7 +561,8 @@ class TestSqlParameterisation(unittest.TestCase):
         self.assertIn("open_interest IS NOT NULL AND open_interest > 0", oi_stmt["sql"])
         self.assertIn("ORDER BY captured_at_bkk DESC LIMIT 1", oi_stmt["sql"])
         self.assertEqual(oi_stmt["args"][0]["value"], "S50Z26")
-        self.assertEqual(oi_stmt["args"][1]["value"], f"{self.DATE}%")
+        self.assertEqual(oi_stmt["args"][1]["value"], self.DATE)
+        self.assertEqual(oi_stmt["args"][2]["value"], "2026-11-21")
 
     @patch("collector.query_turso_pipeline")
     def test_intraday_data_check_binds_date(self, mock_query):
@@ -572,7 +573,8 @@ class TestSqlParameterisation(unittest.TestCase):
 
         stmt = mock_query.call_args[0][2][0]["stmt"]
         self.assertNotIn(self.DATE, stmt["sql"])
-        self.assertEqual(stmt["args"][0], {"type": "text", "value": f"{self.DATE}%"})
+        self.assertEqual(stmt["args"][0], {"type": "text", "value": self.DATE})
+        self.assertEqual(stmt["args"][1], {"type": "text", "value": "2026-11-21"})
 
     @patch("collector.query_turso_pipeline")
     def test_worker_active_check_binds_date(self, mock_query):
@@ -583,7 +585,32 @@ class TestSqlParameterisation(unittest.TestCase):
 
         stmt = mock_query.call_args[0][2][0]["stmt"]
         self.assertNotIn(self.DATE, stmt["sql"])
-        self.assertEqual(stmt["args"][0], {"type": "text", "value": f"{self.DATE}%"})
+        self.assertEqual(stmt["args"][0], {"type": "text", "value": self.DATE})
+        self.assertEqual(stmt["args"][1], {"type": "text", "value": "2026-11-21"})
+
+    def test_ddl_indexes_cover_snapshot_queries(self):
+        import sqlite3
+        from collector import DDL_INDEXES, DDL_STATEMENTS
+
+        self.assertEqual(len(DDL_INDEXES), 6)
+        conn = sqlite3.connect(":memory:")
+        for stmt in DDL_STATEMENTS:
+            conn.execute(stmt)
+
+        plan_latest = " ".join(
+            str(r) for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT SUBSTR(MAX(captured_at_bkk), 1, 10) FROM spot_snapshots;"
+            ).fetchall()
+        )
+        self.assertIn("idx_spot_snapshots_captured", plan_latest)
+
+        plan_range = " ".join(
+            str(r) for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM options_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ?;",
+                ("2026-11-20", "2026-11-21"),
+            ).fetchall()
+        )
+        self.assertIn("idx_options_snapshots_captured", plan_range)
 
 
 class TestTelegramTokenHygiene(unittest.TestCase):
