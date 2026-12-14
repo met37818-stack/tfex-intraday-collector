@@ -406,6 +406,7 @@ DDL_INDEXES: List[str] = [
     "CREATE INDEX IF NOT EXISTS idx_futures_snapshots_sym_captured ON futures_snapshots(symbol, captured_at_bkk);",
     "CREATE INDEX IF NOT EXISTS idx_options_snapshots_captured ON options_snapshots(captured_at_bkk);",
     "CREATE INDEX IF NOT EXISTS idx_options_snapshots_sym_captured ON options_snapshots(symbol, captured_at_bkk);",
+    "CREATE INDEX IF NOT EXISTS idx_intraday_tick_errors_trade_date ON intraday_tick_errors(trade_date);",
 ]
 
 DDL_STATEMENTS: List[str] = [ddl_spot, ddl_futures, ddl_options, ddl_telegram_log, ddl_tick_errors, *DDL_INDEXES]
@@ -615,9 +616,11 @@ def ensure_telegram_log_table(pipeline_url: str, auth_token: str) -> None:
         error_message TEXT
     );
     """
+    ddl_err_idx = "CREATE INDEX IF NOT EXISTS idx_intraday_tick_errors_trade_date ON intraday_tick_errors(trade_date);"
     reqs = [
         {"type": "execute", "stmt": {"sql": ddl_tg.strip()}},
         {"type": "execute", "stmt": {"sql": ddl_err.strip()}},
+        {"type": "execute", "stmt": {"sql": ddl_err_idx}},
         {"type": "close"}
     ]
     try:

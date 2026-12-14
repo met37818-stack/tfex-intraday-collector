@@ -671,7 +671,7 @@ class TestSqlParameterisation(unittest.TestCase):
         import sqlite3
         from collector import DDL_INDEXES, DDL_STATEMENTS
 
-        self.assertEqual(len(DDL_INDEXES), 6)
+        self.assertEqual(len(DDL_INDEXES), 7)
         conn = sqlite3.connect(":memory:")
         for stmt in DDL_STATEMENTS:
             conn.execute(stmt)
@@ -717,6 +717,15 @@ class TestSqlParameterisation(unittest.TestCase):
             ).fetchall()
         )
         self.assertIn("idx_spot_snapshots_captured", plan_has_data)
+
+        plan_err = " ".join(
+            str(r) for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM intraday_tick_errors WHERE trade_date = ?;",
+                ("2026-11-20",),
+            ).fetchall()
+        )
+        self.assertIn("idx_intraday_tick_errors_trade_date", plan_err)
+        self.assertNotIn("SCAN intraday_tick_errors", plan_err)
 
 
 class TestTelegramTokenHygiene(unittest.TestCase):
