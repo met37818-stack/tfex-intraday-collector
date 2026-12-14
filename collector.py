@@ -410,6 +410,20 @@ DDL_INDEXES: List[str] = [
 
 DDL_STATEMENTS: List[str] = [ddl_spot, ddl_futures, ddl_options, ddl_telegram_log, ddl_tick_errors, *DDL_INDEXES]
 
+_ensured_ddl_urls: Set[str] = set()
+_ensured_ddl_lock = threading.Lock()
+
+
+def ensure_ddl_statements(pipeline_url: str, auth_token: str) -> None:
+    """Ensures all intraday tables and indexes exist once per pipeline_url per process."""
+    with _ensured_ddl_lock:
+        if pipeline_url in _ensured_ddl_urls:
+            return
+        reqs = [{"type": "execute", "stmt": {"sql": ddl.strip()}} for ddl in DDL_STATEMENTS]
+        reqs.append({"type": "close"})
+        query_turso_pipeline(pipeline_url, auth_token, reqs)
+        _ensured_ddl_urls.add(pipeline_url)
+
 
 def build_turso_pipeline_payload(
     spot_rows: List[Dict[str, Any]],
@@ -417,12 +431,6 @@ def build_turso_pipeline_payload(
     options_rows: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
     requests_list: List[Dict[str, Any]] = []
-
-    for ddl in DDL_STATEMENTS:
-        requests_list.append({
-            "type": "execute",
-            "stmt": {"sql": ddl.strip()}
-        })
 
     insert_spot_sql = """
     INSERT INTO spot_snapshots (captured_at_bkk, symbol, last, volume, value)
@@ -560,6 +568,7 @@ def save_cdc_batch_to_turso(
 ) -> None:
     if not futures_rows and not options_rows and not spot_rows:
         return
+    ensure_ddl_statements(pipeline_url, auth_token)
     payload = build_turso_pipeline_payload(
         spot_rows or [],
         futures_rows,
@@ -700,7 +709,7 @@ def _day_range_bounds(trade_date: str) -> Tuple[str, str]:
 
 def has_intraday_data_for_date(pipeline_url: str, auth_token: str, trade_date: str) -> bool:
     day_start, day_end = _day_range_bounds(trade_date)
-    sql = "SELECT COUNT(*) as cnt FROM spot_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ?;"
+    sql = "SELECT 1 FROM spot_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ? LIMIT 1;"
     reqs = [
         {"type": "execute", "stmt": {"sql": sql, "args": [to_turso_arg(day_start), to_turso_arg(day_end)]}},
         {"type": "close"}
@@ -709,7 +718,7 @@ def has_intraday_data_for_date(pipeline_url: str, auth_token: str, trade_date: s
         results = query_turso_pipeline(pipeline_url, auth_token, reqs)
         if results and results[0].get("type") == "ok":
             rows = _rows_from_result(results[0])
-            if rows and (rows[0].get("cnt") or 0) > 0:
+            if rows:
                 return True
     except Exception as e:
         logger.warning(f"Error checking intraday data existence for {trade_date}: {e}")
@@ -811,19 +820,16 @@ def query_turso_intraday_stats(pipeline_url: str, auth_token: str, trade_date: s
         ("SELECT last, volume, value, captured_at_bkk FROM spot_snapshots "
          "WHERE captured_at_bkk >= ? AND captured_at_bkk < ? ORDER BY captured_at_bkk DESC LIMIT 1;", [day_start, day_end]),
         # 2. futures stats
-        ("SELECT COUNT(*) as fut_count, COUNT(DISTINCT symbol) as fut_syms FROM futures_snapshots "
+        ("SELECT COUNT(*) as fut_count FROM futures_snapshots "
          "WHERE captured_at_bkk >= ? AND captured_at_bkk < ?;", [day_start, day_end]),
-        # 3. latest front futures (front quarter series first, then any valid last price)
-        ("""SELECT symbol, last, bid, ask, volume, open_interest, captured_at_bkk
-FROM futures_snapshots
-WHERE captured_at_bkk >= ? AND captured_at_bkk < ?
-ORDER BY (CASE WHEN symbol = ? AND last IS NOT NULL AND last > 0 THEN 3
-               WHEN symbol = ? THEN 2
-               WHEN last IS NOT NULL AND last > 0 THEN 1 ELSE 0 END) DESC,
-         captured_at_bkk DESC
-LIMIT 1;""", [day_start, day_end, front_fut_arg, front_fut_arg]),
+        # 3. latest front futures (tier 3: front symbol with valid last price)
+        ("SELECT symbol, last, bid, ask, volume, open_interest, captured_at_bkk "
+         "FROM futures_snapshots "
+         "WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ? "
+         "AND last IS NOT NULL AND last > 0 "
+         "ORDER BY captured_at_bkk DESC LIMIT 1;", [front_fut_arg, day_start, day_end]),
         # 4. options stats
-        ("SELECT COUNT(*) as opt_count, COUNT(DISTINCT symbol) as opt_syms FROM options_snapshots "
+        ("SELECT COUNT(*) as opt_count FROM options_snapshots "
          "WHERE captured_at_bkk >= ? AND captured_at_bkk < ?;", [day_start, day_end]),
         # 5. morning bars
         ("SELECT COUNT(*) as morning_bars, MIN(captured_at_bkk) as min_morning, MAX(captured_at_bkk) as max_morning "
@@ -843,6 +849,22 @@ LIMIT 1;""", [day_start, day_end, front_fut_arg, front_fut_arg]),
         ("SELECT open_interest FROM futures_snapshots "
          "WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ? AND open_interest IS NOT NULL AND open_interest > 0 "
          "ORDER BY captured_at_bkk DESC LIMIT 1;", [front_fut_arg, day_start, day_end]),
+        # 11. latest front futures fallback (tier 2: front symbol, any last)
+        ("SELECT symbol, last, bid, ask, volume, open_interest, captured_at_bkk "
+         "FROM futures_snapshots "
+         "WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ? "
+         "ORDER BY captured_at_bkk DESC LIMIT 1;", [front_fut_arg, day_start, day_end]),
+        # 12. latest futures fallback (tier 1: any symbol with valid last price)
+        ("SELECT symbol, last, bid, ask, volume, open_interest, captured_at_bkk "
+         "FROM futures_snapshots "
+         "WHERE captured_at_bkk >= ? AND captured_at_bkk < ? "
+         "AND last IS NOT NULL AND last > 0 "
+         "ORDER BY captured_at_bkk DESC LIMIT 1;", [day_start, day_end]),
+        # 13. latest futures fallback (tier 0: any symbol, any last)
+        ("SELECT symbol, last, bid, ask, volume, open_interest, captured_at_bkk "
+         "FROM futures_snapshots "
+         "WHERE captured_at_bkk >= ? AND captured_at_bkk < ? "
+         "ORDER BY captured_at_bkk DESC LIMIT 1;", [day_start, day_end]),
     ]
 
     reqs = [
@@ -876,10 +898,9 @@ LIMIT 1;""", [day_start, day_end, front_fut_arg, front_fut_arg]),
     # 2. Futures stats
     r2 = get_first_row(2)
     stats["fut_count"] = r2.get("fut_count") or 0
-    stats["fut_syms"] = r2.get("fut_syms") or 0
 
-    # 3. Latest front futures
-    r3 = get_first_row(3)
+    # 3. Latest front futures (with indexed fallback tiers 3 -> 2 -> 1 -> 0)
+    r3 = get_first_row(3) or get_first_row(11) or get_first_row(12) or get_first_row(13)
     stats["fut_symbol"] = r3.get("symbol") or front_fut_symbol
     stats["fut_last"] = r3.get("last")
     stats["fut_bid"] = r3.get("bid")
@@ -894,7 +915,6 @@ LIMIT 1;""", [day_start, day_end, front_fut_arg, front_fut_arg]),
     # 4. Options stats
     r4 = get_first_row(4)
     stats["opt_count"] = r4.get("opt_count") or 0
-    stats["opt_syms"] = r4.get("opt_syms") or 0
 
     # 5. Morning bars
     r5 = get_first_row(5)
@@ -1788,6 +1808,7 @@ def collect_and_save_snapshot(
         raise RuntimeError(f"Zero records collected from Settrade Open API at {timestamp_bkk_str} (Possible API Outage/Timeout)")
 
     # 4. Write to Turso via HTTP Pipeline
+    ensure_ddl_statements(turso_pipeline_url, turso_token)
     payload = build_turso_pipeline_payload(spot_snapshots, futures_snapshots, options_snapshots)
     execute_turso_pipeline(turso_pipeline_url, turso_token, payload)
 

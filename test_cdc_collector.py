@@ -541,22 +541,32 @@ class TestSqlParameterisation(unittest.TestCase):
         mock_query.return_value = [
             _ok(["spot_count", "min_ts", "max_ts"], [[15, "2026-11-20 09:45:00", "2026-11-20 10:00:00"]]),
             _ok(["last", "volume", "value", "captured_at_bkk"], [[992.28, 1000.0, 2000.0, "2026-11-20 10:00:00"]]),
-            _ok(["fut_count", "fut_syms"], [[15, 1]]),
+            _ok(["fut_count"], [[15]]),
             _ok(["symbol", "last", "bid", "ask", "volume", "open_interest", "captured_at_bkk"],
                 [["S50Z26", 992.20, 992.10, 992.30, 500.0, None, "2026-11-20 10:00:00"]]),
-            _ok(["opt_count", "opt_syms"], [[100, 10]]),
+            _ok(["opt_count"], [[100]]),
             _ok(["morning_bars", "min_morning", "max_morning"], [[15, "2026-11-20 09:45:00", "2026-11-20 10:00:00"]]),
             _ok(["afternoon_bars", "min_afternoon", "max_afternoon"], [[0, None, None]]),
             _ok(["page_count"], [[1000]]),
             _ok(["page_size"], [[4096]]),
             _ok(["err_count"], [[0]]),
             _ok(["open_interest"], [[476505.0]]),
+            _ok(["symbol", "last", "bid", "ask", "volume", "open_interest", "captured_at_bkk"], []),
+            _ok(["symbol", "last", "bid", "ask", "volume", "open_interest", "captured_at_bkk"], []),
+            _ok(["symbol", "last", "bid", "ask", "volume", "open_interest", "captured_at_bkk"], []),
         ]
 
         stats = query_turso_intraday_stats("https://dummy/v2/pipeline", "tok", self.DATE)
         self.assertEqual(stats["fut_oi"], 476505.0)
+        self.assertEqual(stats["fut_count"], 15)
+        self.assertEqual(stats["opt_count"], 100)
 
         stmts = [r["stmt"] for r in mock_query.call_args[0][2] if r["type"] == "execute"]
+        self.assertNotIn("COUNT(DISTINCT", stmts[2]["sql"].upper())
+        self.assertNotIn("COUNT(DISTINCT", stmts[4]["sql"].upper())
+        for stmt in stmts:
+            self.assertNotIn("ORDER BY (CASE", stmt["sql"].upper())
+
         oi_stmt = stmts[10]
         self.assertIn("open_interest IS NOT NULL AND open_interest > 0", oi_stmt["sql"])
         self.assertIn("ORDER BY captured_at_bkk DESC LIMIT 1", oi_stmt["sql"])
@@ -565,16 +575,85 @@ class TestSqlParameterisation(unittest.TestCase):
         self.assertEqual(oi_stmt["args"][2]["value"], "2026-11-21")
 
     @patch("collector.query_turso_pipeline")
+    def test_stat_queries_front_futures_fallback_tiers(self, mock_query):
+        from collector import query_turso_intraday_stats
+
+        def _ok(cols, rows):
+            return {
+                "type": "ok",
+                "response": {
+                    "result": {
+                        "cols": [{"name": c} for c in cols],
+                        "rows": [[{"type": "null"} if v is None else {"type": "text" if isinstance(v, str) else "float", "value": str(v)} for v in r] for r in rows],
+                    }
+                },
+            }
+
+        fut_cols = ["symbol", "last", "bid", "ask", "volume", "open_interest", "captured_at_bkk"]
+        base = [
+            _ok(["spot_count", "min_ts", "max_ts"], [[1, "2026-11-20 09:45:00", "2026-11-20 09:45:00"]]),
+            _ok(["last", "volume", "value", "captured_at_bkk"], [[992.0, 10.0, 20.0, "2026-11-20 09:45:00"]]),
+            _ok(["fut_count"], [[2]]),
+            _ok(fut_cols, []),  # 3: tier 3 empty
+            _ok(["opt_count"], [[0]]),
+            _ok(["morning_bars", "min_morning", "max_morning"], [[1, "2026-11-20 09:45:00", "2026-11-20 09:45:00"]]),
+            _ok(["afternoon_bars", "min_afternoon", "max_afternoon"], [[0, None, None]]),
+            _ok(["page_count"], [[10]]),
+            _ok(["page_size"], [[4096]]),
+            _ok(["err_count"], [[0]]),
+            _ok(["open_interest"], []),
+        ]
+
+        # Tier 2 hit (front symbol with last=None -> mid-price fallback from bid/ask)
+        mock_query.return_value = base + [
+            _ok(fut_cols, [["S50Z26", None, 991.0, 992.0, 0.0, 100.0, "2026-11-20 09:45:00"]]),
+            _ok(fut_cols, [["S50H27", 995.0, 994.0, 996.0, 5.0, 50.0, "2026-11-20 09:45:00"]]),
+            _ok(fut_cols, [["S50H27", 995.0, 994.0, 996.0, 5.0, 50.0, "2026-11-20 09:45:00"]]),
+        ]
+        stats_t2 = query_turso_intraday_stats("https://dummy/v2/pipeline", "tok", self.DATE)
+        self.assertEqual(stats_t2["fut_symbol"], "S50Z26")
+        self.assertEqual(stats_t2["fut_last"], 991.5)
+
+        # Tier 1 hit (front symbol absent, non-front symbol with valid last > 0)
+        mock_query.return_value = base + [
+            _ok(fut_cols, []),
+            _ok(fut_cols, [["S50H27", 995.0, 994.0, 996.0, 5.0, 50.0, "2026-11-20 09:45:00"]]),
+            _ok(fut_cols, [["S50M27", None, 990.0, 991.0, 0.0, 10.0, "2026-11-20 09:45:00"]]),
+        ]
+        stats_t1 = query_turso_intraday_stats("https://dummy/v2/pipeline", "tok", self.DATE)
+        self.assertEqual(stats_t1["fut_symbol"], "S50H27")
+        self.assertEqual(stats_t1["fut_last"], 995.0)
+
+        # Tier 0 hit (only non-front symbol with last=None)
+        mock_query.return_value = base + [
+            _ok(fut_cols, []),
+            _ok(fut_cols, []),
+            _ok(fut_cols, [["S50M27", None, 990.0, 991.0, 0.0, 10.0, "2026-11-20 09:45:00"]]),
+        ]
+        stats_t0 = query_turso_intraday_stats("https://dummy/v2/pipeline", "tok", self.DATE)
+        self.assertEqual(stats_t0["fut_symbol"], "S50M27")
+        self.assertEqual(stats_t0["fut_last"], 990.5)
+
+    @patch("collector.query_turso_pipeline")
     def test_intraday_data_check_binds_date(self, mock_query):
         from collector import has_intraday_data_for_date
 
         mock_query.return_value = []
-        has_intraday_data_for_date("https://dummy/v2/pipeline", "tok", self.DATE)
+        self.assertFalse(has_intraday_data_for_date("https://dummy/v2/pipeline", "tok", self.DATE))
 
         stmt = mock_query.call_args[0][2][0]["stmt"]
+        self.assertIn("SELECT 1 FROM spot_snapshots", stmt["sql"])
+        self.assertIn("LIMIT 1", stmt["sql"])
+        self.assertNotIn("COUNT(", stmt["sql"].upper())
         self.assertNotIn(self.DATE, stmt["sql"])
         self.assertEqual(stmt["args"][0], {"type": "text", "value": self.DATE})
         self.assertEqual(stmt["args"][1], {"type": "text", "value": "2026-11-21"})
+
+        mock_query.return_value = [{
+            "type": "ok",
+            "response": {"result": {"cols": [{"name": "1"}], "rows": [[{"type": "integer", "value": "1"}]]}},
+        }]
+        self.assertTrue(has_intraday_data_for_date("https://dummy/v2/pipeline", "tok", self.DATE))
 
     @patch("collector.query_turso_pipeline")
     def test_worker_active_check_binds_date(self, mock_query):
@@ -611,6 +690,33 @@ class TestSqlParameterisation(unittest.TestCase):
             ).fetchall()
         )
         self.assertIn("idx_options_snapshots_captured", plan_range)
+
+        plan_fut_cnt = " ".join(
+            str(r) for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM futures_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ?;",
+                ("2026-11-20", "2026-11-21"),
+            ).fetchall()
+        )
+        self.assertIn("idx_futures_snapshots_captured", plan_fut_cnt)
+
+        plan_fut_tier3 = " ".join(
+            str(r) for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT symbol, last, bid, ask, volume, open_interest, captured_at_bkk "
+                "FROM futures_snapshots WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ? "
+                "AND last IS NOT NULL AND last > 0 ORDER BY captured_at_bkk DESC LIMIT 1;",
+                ("S50Z26", "2026-11-20", "2026-11-21"),
+            ).fetchall()
+        )
+        self.assertIn("idx_futures_snapshots_sym_captured", plan_fut_tier3)
+        self.assertNotIn("TEMP B-TREE", plan_fut_tier3)
+
+        plan_has_data = " ".join(
+            str(r) for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM spot_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ? LIMIT 1;",
+                ("2026-11-20", "2026-11-21"),
+            ).fetchall()
+        )
+        self.assertIn("idx_spot_snapshots_captured", plan_has_data)
 
 
 class TestTelegramTokenHygiene(unittest.TestCase):
@@ -1348,6 +1454,112 @@ class TestLowPriorityFixes(unittest.TestCase):
         self.assertNotIn("https://api.telegram.org", sent_text)
         self.assertIn("&lt;Failure&gt;", sent_text)
         self.assertIn("&lt;bad&gt;", sent_text)
+
+    def test_build_turso_pipeline_payload_excludes_ddl_statements(self):
+        payload = build_turso_pipeline_payload(
+            spot_rows=[{"captured_at_bkk": "2026-11-20 10:00:00", "symbol": "SET50", "last": 990.0, "volume": 100.0, "value": 200.0}],
+            futures_rows=[],
+            options_rows=[],
+        )
+        reqs = payload["requests"]
+        self.assertEqual(len(reqs), 2)
+        self.assertIn("INSERT INTO spot_snapshots", reqs[0]["stmt"]["sql"])
+        self.assertEqual(reqs[1], {"type": "close"})
+        for r in reqs:
+            if r["type"] == "execute":
+                sql_upper = r["stmt"]["sql"].upper()
+                self.assertNotIn("CREATE TABLE", sql_upper)
+                self.assertNotIn("CREATE INDEX", sql_upper)
+
+    def test_ensure_ddl_statements_once_per_url_and_retries_on_failure(self):
+        import collector
+
+        collector._ensured_ddl_urls.clear()
+        try:
+            with patch("collector.query_turso_pipeline", side_effect=RuntimeError("boom")) as mock_q:
+                with self.assertRaises(RuntimeError):
+                    collector.ensure_ddl_statements("https://db.turso.io/v2/pipeline", "tok")
+                self.assertEqual(mock_q.call_count, 1)
+                self.assertNotIn("https://db.turso.io/v2/pipeline", collector._ensured_ddl_urls)
+
+            with patch("collector.query_turso_pipeline", return_value=[]) as mock_q:
+                collector.ensure_ddl_statements("https://db.turso.io/v2/pipeline", "tok")
+                collector.ensure_ddl_statements("https://db.turso.io/v2/pipeline", "tok")
+                self.assertEqual(mock_q.call_count, 1)
+                reqs = mock_q.call_args[0][2]
+                self.assertEqual(len(reqs), len(collector.DDL_STATEMENTS) + 1)
+                self.assertEqual(reqs[-1], {"type": "close"})
+
+                # Different URL still runs once
+                collector.ensure_ddl_statements("https://other.turso.io/v2/pipeline", "tok")
+                self.assertEqual(mock_q.call_count, 2)
+        finally:
+            collector._ensured_ddl_urls.clear()
+
+    def test_ensure_ddl_statements_concurrent_calls_execute_once(self):
+        import threading
+        import time
+        import collector
+
+        collector._ensured_ddl_urls.clear()
+        num_threads = 8
+        start_barrier = threading.Barrier(num_threads)
+        errors = []
+
+        def slow_query(*args, **kwargs):
+            time.sleep(0.02)
+            return []
+
+        def worker():
+            try:
+                start_barrier.wait(timeout=5)
+                collector.ensure_ddl_statements("https://db.turso.io/v2/pipeline", "tok")
+            except BaseException as exc:
+                errors.append(exc)
+
+        try:
+            with patch("collector.query_turso_pipeline", side_effect=slow_query) as mock_q:
+                threads = [threading.Thread(target=worker) for _ in range(num_threads)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=5)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(mock_q.call_count, 1)
+            self.assertIn("https://db.turso.io/v2/pipeline", collector._ensured_ddl_urls)
+        finally:
+            collector._ensured_ddl_urls.clear()
+
+    def test_save_cdc_batch_to_turso_ensures_ddl_once_across_flushes(self):
+        import collector
+
+        collector._ensured_ddl_urls.clear()
+        fut_row = {
+            "captured_at_bkk": "2026-11-20 10:00:00",
+            "symbol": "S50Z26",
+            "bid": 990.0,
+            "ask": 990.5,
+            "bid_vol": 10.0,
+            "ask_vol": 12.0,
+            "last": 990.2,
+            "volume": 50.0,
+            "open_interest": 1000.0,
+        }
+        try:
+            with patch("collector.query_turso_pipeline", return_value=[]) as mock_ddl, \
+                 patch("collector.execute_turso_pipeline") as mock_exec:
+                collector.save_cdc_batch_to_turso("https://db.turso.io/v2/pipeline", "tok", [fut_row], [])
+                collector.save_cdc_batch_to_turso("https://db.turso.io/v2/pipeline", "tok", [fut_row], [])
+
+            self.assertEqual(mock_ddl.call_count, 1)
+            self.assertEqual(mock_exec.call_count, 2)
+            for call in mock_exec.call_args_list:
+                payload = call[0][2]
+                self.assertEqual(len(payload["requests"]), 2)
+                self.assertIn("INSERT INTO futures_snapshots", payload["requests"][0]["stmt"]["sql"])
+        finally:
+            collector._ensured_ddl_urls.clear()
 
 
 if __name__ == "__main__":
