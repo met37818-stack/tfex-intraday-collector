@@ -58,6 +58,11 @@ STRIKE_MAX = 1350
 STRIKE_ATM_RANGE = 250
 DEFAULT_ATM_BASE = 920.0
 
+# Options REST quote refresh defaults (used by --session background thread)
+DEFAULT_OPTIONS_QUOTE_REFRESH_INTERVAL_SEC = 90.0
+OPTIONS_QUOTE_REFRESH_WORKERS = 5
+OPTIONS_QUOTE_REFRESH_MAX_RPS = 30.0
+
 # Shared calendar helpers (tfex_common, pinned to a tag in requirements.txt).
 from tfex_common.calendar import (  # noqa: E402
     SET_HOLIDAYS,
@@ -1607,6 +1612,109 @@ class SettradeClientManager:
                 return entry.get("bid"), entry.get("ask")
             return None, None
 
+    @staticmethod
+    def _is_option_symbol(symbol: str) -> bool:
+        return symbol.startswith("S50") and ("C" in symbol[6:] or "P" in symbol[6:])
+
+    def refresh_options_quotes(
+        self,
+        max_workers: int = OPTIONS_QUOTE_REFRESH_WORKERS,
+        max_rps: float = OPTIONS_QUOTE_REFRESH_MAX_RPS,
+        limiter: Optional[PacedRateLimiter] = None,
+    ) -> Dict[str, int]:
+        """
+        Periodically refreshes last, volume, and open_interest for active option
+        symbols in latest_market_state via Settrade REST get_quote_symbol().
+        Preserves live streaming Bid/Offer fields and only queues into
+        coalesced_buffer when is_tick_changed() detects a real change.
+        """
+        stats = {"queried": 0, "updated": 0, "buffered": 0, "errors": 0}
+        market_data = self.market_data
+        if market_data is None:
+            return stats
+
+        with self._cache_lock:
+            option_symbols = [
+                sym for sym in self.latest_market_state.keys()
+                if self._is_option_symbol(sym)
+            ]
+
+        if not option_symbols:
+            return stats
+
+        pacer = limiter or PacedRateLimiter(max_rps=max_rps)
+        worker_count = max(1, min(int(max_workers), len(option_symbols)))
+
+        def _fetch_one(sym: str) -> Tuple[str, Optional[Dict[str, Optional[float]]], bool]:
+            pacer.acquire()
+            try:
+                quote = market_data.get_quote_symbol(sym)
+                if not quote or not isinstance(quote, dict):
+                    return sym, None, False
+                return sym, extract_derivatives_data(quote), False
+            except SettradeError:
+                return sym, None, False
+            except Exception as exc:
+                logger.debug(f"[OPTIONS QUOTE] Refresh error for {sym}: {type(exc).__name__}: {exc}")
+                return sym, None, True
+
+        fetched: List[Tuple[str, Dict[str, Optional[float]]]] = []
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [executor.submit(_fetch_one, sym) for sym in option_symbols]
+            for fut in as_completed(futures):
+                sym, fields, had_error = fut.result()
+                stats["queried"] += 1
+                if had_error:
+                    stats["errors"] += 1
+                elif fields is not None:
+                    fetched.append((sym, fields))
+
+        if not fetched:
+            return stats
+
+        now_bkk = datetime.now(BANGKOK_TZ)
+        ts_str = now_bkk.strftime("%Y-%m-%d %H:%M:%S")
+        now_ts = pytime.time()
+
+        with self._cache_lock:
+            for sym, fields in fetched:
+                existing = self.latest_market_state.get(sym)
+                if existing is None:
+                    continue
+
+                prev_state = (
+                    self.coalesced_buffer.get(sym)
+                    or self.last_persisted_state.get(sym)
+                    or existing
+                )
+                updated = dict(existing)
+                if fields.get("last") is not None:
+                    updated["last"] = fields["last"]
+                rest_vol = fields.get("volume")
+                if rest_vol is not None and (rest_vol > 0.0 or updated.get("volume") is None):
+                    updated["volume"] = rest_vol
+                if fields.get("open_interest") is not None:
+                    updated["open_interest"] = fields["open_interest"]
+
+                if (
+                    updated.get("last") != existing.get("last")
+                    or updated.get("volume") != existing.get("volume")
+                    or updated.get("open_interest") != existing.get("open_interest")
+                ):
+                    stats["updated"] += 1
+
+                if is_tick_changed(prev_state, updated):
+                    updated["captured_at_bkk"] = ts_str
+                    updated["updated_at"] = now_ts
+                    self.latest_market_state[sym] = updated
+                    self.coalesced_buffer[sym] = updated
+                    self.cdc_stats["changed"] += 1
+                    stats["buffered"] += 1
+                else:
+                    self.latest_market_state[sym] = updated
+
+        return stats
+
     def ensure_authenticated(self, max_age_seconds: float = 7200.0) -> None:
         """Proactively re-authenticates if token age exceeds max_age_seconds (default 2 hours)."""
         with self._conn_lock:
@@ -2088,13 +2196,55 @@ def run_session_worker(
                             )
         logger.info("[CDC WATCHDOG] Active watchdog thread exiting.")
 
+    options_refresh_interval = DEFAULT_OPTIONS_QUOTE_REFRESH_INTERVAL_SEC
+    raw_interval = os.environ.get("OPTIONS_QUOTE_REFRESH_INTERVAL_SEC", "").strip()
+    if raw_interval:
+        try:
+            options_refresh_interval = max(15.0, float(raw_interval))
+        except ValueError:
+            logger.warning(
+                f"[OPTIONS QUOTE] Invalid OPTIONS_QUOTE_REFRESH_INTERVAL_SEC={raw_interval!r}; "
+                f"using default {DEFAULT_OPTIONS_QUOTE_REFRESH_INTERVAL_SEC:.0f}s."
+            )
+    options_refresh_workers = max(1, min(workers, OPTIONS_QUOTE_REFRESH_WORKERS))
+    options_refresh_rps = min(max_rps, OPTIONS_QUOTE_REFRESH_MAX_RPS)
+
+    def options_quote_refresh_loop():
+        logger.info(
+            f"[OPTIONS QUOTE] Background REST quote refresh thread started "
+            f"(interval={options_refresh_interval:.0f}s, workers={options_refresh_workers}, max_rps={options_refresh_rps:.0f})."
+        )
+        while not stop_event.wait(options_refresh_interval):
+            now_t = datetime.now(BANGKOK_TZ).time()
+            if not force and not is_tick_within_session(now_t):
+                continue
+            try:
+                res = settrade_mgr.refresh_options_quotes(
+                    max_workers=options_refresh_workers,
+                    max_rps=options_refresh_rps,
+                )
+                if res["queried"] > 0:
+                    logger.info(
+                        f"[OPTIONS QUOTE] Refreshed {res['queried']} active options: "
+                        f"updated={res['updated']}, buffered={res['buffered']}, errors={res['errors']}."
+                    )
+            except Exception as oe:
+                logger.warning(f"[OPTIONS QUOTE] Unexpected refresh loop error: {oe}")
+        logger.info("[OPTIONS QUOTE] Background REST quote refresh thread exiting.")
+
     if telegram_bot_token and telegram_chat_id:
         ensure_telegram_log_table(turso_pipeline_url, turso_token)
 
     flush_thread = threading.Thread(target=cdc_flush_loop, daemon=True, name="CDCFlushThread")
     watchdog_thread = threading.Thread(target=cdc_watchdog_loop, daemon=True, name="CDCWatchdogThread")
+    options_refresh_thread = threading.Thread(
+        target=options_quote_refresh_loop,
+        daemon=True,
+        name="OptionsQuoteRefreshThread",
+    )
     flush_thread.start()
     watchdog_thread.start()
+    options_refresh_thread.start()
 
     skip_final_flush = False
     session_error_count = 0
@@ -2283,6 +2433,7 @@ def run_session_worker(
         stop_event.set()
         flush_thread.join(timeout=5.0)
         watchdog_thread.join(timeout=5.0)
+        options_refresh_thread.join(timeout=5.0)
         if not skip_final_flush:
             if not flush_thread.is_alive():
                 try:

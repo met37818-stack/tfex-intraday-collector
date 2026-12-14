@@ -1571,6 +1571,153 @@ class TestLowPriorityFixes(unittest.TestCase):
             collector._ensured_ddl_urls.clear()
 
 
+class TestOptionsQuoteRefresh(unittest.TestCase):
+
+    def _make_mgr_with_options(self):
+        mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
+        mgr.market_data = MagicMock()
+        mgr.latest_market_state["S50Z26"] = {
+            "symbol": "S50Z26",
+            "bid": 920.0,
+            "ask": 920.5,
+            "bid_vol": 100.0,
+            "ask_vol": 120.0,
+            "last": 920.2,
+            "volume": 5000.0,
+            "open_interest": 100000.0,
+            "captured_at_bkk": "2026-11-20 10:00:00",
+        }
+        mgr.latest_market_state["S50Z26C920"] = {
+            "symbol": "S50Z26C920",
+            "bid": 15.0,
+            "ask": 15.5,
+            "bid_vol": 25.0,
+            "ask_vol": 30.0,
+            "last": None,
+            "volume": 0.0,
+            "open_interest": None,
+            "captured_at_bkk": "2026-11-20 10:00:00",
+        }
+        mgr.latest_market_state["S50Z26P920"] = {
+            "symbol": "S50Z26P920",
+            "bid": 14.0,
+            "ask": 14.5,
+            "bid_vol": 20.0,
+            "ask_vol": 40.0,
+            "last": None,
+            "volume": 0.0,
+            "open_interest": None,
+            "captured_at_bkk": "2026-11-20 10:00:00",
+        }
+        return mgr
+
+    def test_refresh_updates_last_volume_oi_and_preserves_bid_offer(self):
+        mgr = self._make_mgr_with_options()
+        quotes = {
+            "S50Z26C920": {
+                "bid": 14.8,
+                "ask": 15.8,
+                "last": 15.2,
+                "total_volume": 42,
+                "open_interest": 1250,
+            },
+            "S50Z26P920": {
+                "last": 14.3,
+                "total_volume": 18,
+                "open_interest": 980,
+            },
+        }
+        mgr.market_data.get_quote_symbol.side_effect = lambda sym: quotes.get(sym)
+
+        res = mgr.refresh_options_quotes(max_workers=2, max_rps=100.0)
+        self.assertEqual(res["queried"], 2)
+        self.assertEqual(res["updated"], 2)
+        self.assertEqual(res["buffered"], 2)
+        self.assertEqual(res["errors"], 0)
+
+        # Futures symbol must not be queried by options refresh
+        queried_syms = {c[0][0] for c in mgr.market_data.get_quote_symbol.call_args_list}
+        self.assertEqual(queried_syms, {"S50Z26C920", "S50Z26P920"})
+
+        call_state = mgr.latest_market_state["S50Z26C920"]
+        # Live streaming Bid/Offer must remain untouched
+        self.assertEqual(call_state["bid"], 15.0)
+        self.assertEqual(call_state["ask"], 15.5)
+        self.assertEqual(call_state["bid_vol"], 25.0)
+        self.assertEqual(call_state["ask_vol"], 30.0)
+        # REST fields updated with REAL/float-compatible types
+        self.assertIsInstance(call_state["last"], float)
+        self.assertIsInstance(call_state["volume"], float)
+        self.assertIsInstance(call_state["open_interest"], float)
+        self.assertEqual(call_state["last"], 15.2)
+        self.assertEqual(call_state["volume"], 42.0)
+        self.assertEqual(call_state["open_interest"], 1250.0)
+
+        self.assertIn("S50Z26C920", mgr.coalesced_buffer)
+        self.assertIn("S50Z26P920", mgr.coalesced_buffer)
+
+    def test_refresh_skips_coalesced_buffer_when_unchanged(self):
+        mgr = self._make_mgr_with_options()
+        quotes = {
+            "S50Z26C920": {"last": 15.2, "total_volume": 42, "open_interest": 1250},
+            "S50Z26P920": {"last": 14.3, "total_volume": 18, "open_interest": 980},
+        }
+        mgr.market_data.get_quote_symbol.side_effect = lambda sym: quotes.get(sym)
+
+        res1 = mgr.refresh_options_quotes(max_workers=2, max_rps=100.0)
+        self.assertEqual(res1["buffered"], 2)
+
+        # Simulate flush completing
+        for sym in ("S50Z26C920", "S50Z26P920"):
+            mgr.last_persisted_state[sym] = dict(mgr.coalesced_buffer.pop(sym))
+        changed_before = mgr.cdc_stats["changed"]
+
+        # Second refresh with identical values must NOT enqueue into coalesced_buffer
+        res2 = mgr.refresh_options_quotes(max_workers=2, max_rps=100.0)
+        self.assertEqual(res2["queried"], 2)
+        self.assertEqual(res2["updated"], 0)
+        self.assertEqual(res2["buffered"], 0)
+        self.assertEqual(len(mgr.coalesced_buffer), 0)
+        self.assertEqual(mgr.cdc_stats["changed"], changed_before)
+
+        # OI-only change updates latest_market_state without forcing an extra Turso write
+        quotes["S50Z26C920"] = {"last": 15.2, "total_volume": 42, "open_interest": 1300}
+        res3 = mgr.refresh_options_quotes(max_workers=2, max_rps=100.0)
+        self.assertEqual(res3["updated"], 1)
+        self.assertEqual(res3["buffered"], 0)
+        self.assertEqual(len(mgr.coalesced_buffer), 0)
+        self.assertEqual(mgr.latest_market_state["S50Z26C920"]["open_interest"], 1300.0)
+
+    def test_refresh_handles_api_errors_and_none_safely(self):
+        from settrade_v2.errors import SettradeError
+
+        mgr = self._make_mgr_with_options()
+
+        def fake_quote(sym):
+            if sym == "S50Z26C920":
+                raise TimeoutError("gateway timeout")
+            if sym == "S50Z26P920":
+                raise SettradeError("404", "symbol not found", 404)
+            return None
+
+        mgr.market_data.get_quote_symbol.side_effect = fake_quote
+        res = mgr.refresh_options_quotes(max_workers=2, max_rps=100.0)
+
+        self.assertEqual(res["queried"], 2)
+        self.assertEqual(res["updated"], 0)
+        self.assertEqual(res["buffered"], 0)
+        self.assertEqual(res["errors"], 1)
+        # Existing Bid/Offer state must remain intact
+        self.assertEqual(mgr.latest_market_state["S50Z26C920"]["bid"], 15.0)
+        self.assertEqual(mgr.latest_market_state["S50Z26P920"]["ask"], 14.5)
+
+        # None response is also handled cleanly without error
+        mgr.market_data.get_quote_symbol.side_effect = lambda sym: None
+        res_none = mgr.refresh_options_quotes(max_workers=2, max_rps=100.0)
+        self.assertEqual(res_none["errors"], 0)
+        self.assertEqual(res_none["buffered"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 
