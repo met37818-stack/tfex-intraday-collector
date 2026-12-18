@@ -671,7 +671,11 @@ class TestSqlParameterisation(unittest.TestCase):
         import sqlite3
         from collector import DDL_INDEXES, DDL_STATEMENTS
 
-        self.assertEqual(len(DDL_INDEXES), 7)
+        self.assertEqual(len(DDL_INDEXES), 5)
+        joined_ddl = "\n".join(DDL_INDEXES)
+        self.assertNotIn("sym_captured", joined_ddl)
+        self.assertIn("idx_options_snapshots_series_captured", joined_ddl)
+
         conn = sqlite3.connect(":memory:")
         for stmt in DDL_STATEMENTS:
             conn.execute(stmt)
@@ -691,6 +695,14 @@ class TestSqlParameterisation(unittest.TestCase):
         )
         self.assertIn("idx_options_snapshots_captured", plan_range)
 
+        plan_series = " ".join(
+            str(r) for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM options_snapshots WHERE series = ? AND captured_at_bkk >= ? AND captured_at_bkk <= ?;",
+                ("Z26", "2026-11-20 09:45:00", "2026-11-20 09:48:00"),
+            ).fetchall()
+        )
+        self.assertIn("idx_options_snapshots_series_captured", plan_series)
+
         plan_fut_cnt = " ".join(
             str(r) for r in conn.execute(
                 "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM futures_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ?;",
@@ -707,7 +719,7 @@ class TestSqlParameterisation(unittest.TestCase):
                 ("S50Z26", "2026-11-20", "2026-11-21"),
             ).fetchall()
         )
-        self.assertIn("idx_futures_snapshots_sym_captured", plan_fut_tier3)
+        self.assertIn("sqlite_autoindex_futures_snapshots_1", plan_fut_tier3)
         self.assertNotIn("TEMP B-TREE", plan_fut_tier3)
 
         plan_has_data = " ".join(
@@ -1750,14 +1762,25 @@ class TestAuditHardeningFixes(unittest.TestCase):
         collector._ensured_unique_urls.clear()
         collector._ensured_ddl_urls.add("https://db.turso.io/v2/pipeline")
         try:
-            empty_res = [{"type": "ok", "response": {"result": {"cols": [{"name": "name"}], "rows": []}}}]
+            empty_res = [
+                {"type": "ok", "response": {"result": {"cols": [{"name": "name"}], "rows": []}}}
+                for _ in range(3)
+            ]
+            ok_dedup = [{"type": "ok", "response": {"result": {"cols": [], "rows": [], "affected_row_count": 0}}}]
             with patch("collector.query_turso_pipeline", return_value=empty_res), \
-                 patch("collector.execute_pipeline") as mock_ep:
+                 patch("collector.execute_pipeline", return_value=ok_dedup) as mock_ep:
                 collector.ensure_unique_snapshot_indexes("https://db.turso.io/v2/pipeline", "tok")
-            self.assertEqual(mock_ep.call_count, 1)
-            sqls = [r["stmt"]["sql"] for r in mock_ep.call_args.kwargs["requests_list"] if r["type"] == "execute"]
-            self.assertTrue(any("DELETE FROM spot_snapshots" in s for s in sqls))
+            # 3 tables * (1 chunked dedup + 1 separate CREATE UNIQUE INDEX) = 6 calls
+            self.assertEqual(mock_ep.call_count, 6)
+            sqls = [
+                r["stmt"]["sql"]
+                for c in mock_ep.call_args_list
+                for r in c.kwargs["requests_list"]
+                if r["type"] == "execute"
+            ]
+            self.assertTrue(any("DELETE FROM spot_snapshots" in s and "LIMIT 5000" in s for s in sqls))
             self.assertTrue(any("CREATE UNIQUE INDEX IF NOT EXISTS uidx_options_snapshots_sym_captured" in s for s in sqls))
+            self.assertTrue(all(c.kwargs.get("retry_on_read_timeout") is False for c in mock_ep.call_args_list))
         finally:
             collector._ensured_unique_urls.clear()
             collector._ensured_ddl_urls.discard("https://db.turso.io/v2/pipeline")
@@ -1938,6 +1961,228 @@ class TestAuditHardeningFixes(unittest.TestCase):
             mock_dt.strftime = datetime.strftime
             mgr.on_bid_offer({"is_success": True, "data": {"symbol": "S50Z26", "last": 920.0}})
         self.assertEqual(len(mgr.coalesced_buffer), 1)
+
+
+class TestQuotaOptimizationFixes(unittest.TestCase):
+
+    def test_ensure_unique_snapshot_indexes_skips_when_sqlite_autoindex_present(self):
+        import collector
+
+        def _ok(cols, rows):
+            return {
+                "type": "ok",
+                "response": {
+                    "result": {
+                        "cols": [{"name": c} for c in cols],
+                        "rows": [
+                            [{"type": "integer" if isinstance(v, int) else "text", "value": str(v)} for v in r]
+                            for r in rows
+                        ],
+                    }
+                },
+            }
+
+        collector._ensured_unique_urls.clear()
+        collector._ensured_ddl_urls.add("https://db.turso.io/v2/pipeline")
+        try:
+            idx_list_res = [
+                _ok(["seq", "name", "unique", "origin", "partial"], [
+                    [0, "sqlite_autoindex_spot_snapshots_1", 1, "u", 0],
+                    [1, "idx_spot_snapshots_sym_captured", 0, "c", 0],
+                ]),
+                _ok(["seq", "name", "unique", "origin", "partial"], [
+                    [0, "sqlite_autoindex_futures_snapshots_1", 1, "u", 0],
+                    [1, "uidx_futures_snapshots_sym_captured", 1, "c", 0],
+                ]),
+                _ok(["seq", "name", "unique", "origin", "partial"], [
+                    [0, "sqlite_autoindex_options_snapshots_1", 1, "u", 0],
+                ]),
+            ]
+            idx_info_res = [
+                _ok(["seqno", "cid", "name"], [[0, 2, "symbol"], [1, 1, "captured_at_bkk"]])
+                for _ in range(4)
+            ]
+            with patch("collector.query_turso_pipeline", side_effect=[idx_list_res, idx_info_res]), \
+                 patch("collector.execute_pipeline") as mock_ep:
+                collector.ensure_unique_snapshot_indexes("https://db.turso.io/v2/pipeline", "tok")
+
+            # Only 1 drop-redundant-indexes pipeline; NO DELETE and NO CREATE UNIQUE INDEX
+            self.assertEqual(mock_ep.call_count, 1)
+            drop_sqls = [r["stmt"]["sql"] for r in mock_ep.call_args.kwargs["requests_list"] if r["type"] == "execute"]
+            self.assertIn("DROP INDEX IF EXISTS idx_spot_snapshots_sym_captured;", drop_sqls)
+            self.assertIn("DROP INDEX IF EXISTS uidx_futures_snapshots_sym_captured;", drop_sqls)
+            self.assertFalse(any("sqlite_autoindex" in s for s in drop_sqls))
+            self.assertFalse(any("DELETE" in s or "CREATE UNIQUE INDEX" in s for s in drop_sqls))
+        finally:
+            collector._ensured_unique_urls.clear()
+            collector._ensured_ddl_urls.discard("https://db.turso.io/v2/pipeline")
+
+    def test_depth_only_tick_debounced_while_price_change_flushes_immediately(self):
+        mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
+        mgr.force_session = True
+        mgr.depth_debounce_seconds = 15.0
+
+        with patch("collector.pytime.time", side_effect=[1000.0, 1004.0, 1006.0, 1020.0]):
+            # 1. Initial tick -> buffered
+            mgr.on_bid_offer({"is_success": True, "data": {
+                "symbol": "S50Z26", "bid_price1": 920.0, "ask_price1": 920.5,
+                "bid_volume1": 100, "ask_volume1": 150, "last": 920.2, "total_volume": 500,
+            }})
+            self.assertEqual(mgr.cdc_stats["changed"], 1)
+            mgr.last_persisted_state["S50Z26"] = dict(mgr.coalesced_buffer.pop("S50Z26"))
+            mgr.last_depth_flush_at["S50Z26"] = 1000.0
+
+            # 2. Depth-only change at +4s (< 15s) -> debounced
+            mgr.on_bid_offer({"is_success": True, "data": {
+                "symbol": "S50Z26", "bid_price1": 920.0, "ask_price1": 920.5,
+                "bid_volume1": 110, "ask_volume1": 150, "last": 920.2, "total_volume": 500,
+            }})
+            self.assertEqual(mgr.cdc_stats["changed"], 1)
+            self.assertEqual(mgr.cdc_stats["deduped"], 1)
+            self.assertNotIn("S50Z26", mgr.coalesced_buffer)
+
+            # 3. Price change at +6s -> flushed immediately
+            mgr.on_bid_offer({"is_success": True, "data": {
+                "symbol": "S50Z26", "bid_price1": 920.1, "ask_price1": 920.5,
+                "bid_volume1": 110, "ask_volume1": 150, "last": 920.2, "total_volume": 500,
+            }})
+            self.assertEqual(mgr.cdc_stats["changed"], 2)
+            self.assertIn("S50Z26", mgr.coalesced_buffer)
+            mgr.last_persisted_state["S50Z26"] = dict(mgr.coalesced_buffer.pop("S50Z26"))
+
+            # 4. Depth-only change at +20s (>= 15s) -> buffered
+            mgr.on_bid_offer({"is_success": True, "data": {
+                "symbol": "S50Z26", "bid_price1": 920.1, "ask_price1": 920.5,
+                "bid_volume1": 200, "ask_volume1": 150, "last": 920.2, "total_volume": 500,
+            }})
+            self.assertEqual(mgr.cdc_stats["changed"], 3)
+            self.assertIn("S50Z26", mgr.coalesced_buffer)
+
+    def test_on_conflict_where_guard_skips_identical_row_rewrite(self):
+        import sqlite3
+        from collector import DDL_STATEMENTS, build_turso_pipeline_payload
+
+        conn = sqlite3.connect(":memory:")
+        for stmt in DDL_STATEMENTS:
+            conn.execute(stmt)
+
+        def _exec_payload(payload):
+            for req in payload["requests"]:
+                if req["type"] != "execute":
+                    continue
+                sql = req["stmt"]["sql"]
+                if sql in ("BEGIN;", "COMMIT;"):
+                    continue
+                args = [
+                    None if a["type"] == "null" else (float(a["value"]) if a["type"] == "float" else int(a["value"]) if a["type"] == "integer" else a["value"])
+                    for a in req["stmt"]["args"]
+                ]
+                conn.execute(sql, args)
+
+        opt_row = {
+            "captured_at_bkk": "2026-11-20 10:00:00",
+            "symbol": "S50Z26C950",
+            "series": "Z26",
+            "strike": 950.0,
+            "option_type": "C",
+            "bid": 10.0,
+            "ask": 10.5,
+            "bid_vol": 20.0,
+            "ask_vol": 30.0,
+            "last": 10.2,
+            "volume": 50.0,
+            "open_interest": 100.0,
+        }
+        _exec_payload(build_turso_pipeline_payload([], [], [opt_row]))
+        self.assertEqual(conn.total_changes, 1)
+
+        # Identical row -> WHERE guard prevents rewrite (total_changes stays 1)
+        _exec_payload(build_turso_pipeline_payload([], [], [opt_row]))
+        self.assertEqual(conn.total_changes, 1)
+
+        # Null-coalescing row -> COALESCE(NULL, existing) == existing -> total_changes stays 1
+        partial_row = dict(opt_row, bid=None, ask=None, open_interest=None)
+        _exec_payload(build_turso_pipeline_payload([], [], [partial_row]))
+        self.assertEqual(conn.total_changes, 1)
+
+        # Changed value -> updates row (total_changes becomes 2)
+        changed_row = dict(opt_row, last=11.0)
+        _exec_payload(build_turso_pipeline_payload([], [], [changed_row]))
+        self.assertEqual(conn.total_changes, 2)
+
+    def test_prune_old_intraday_snapshots_retention_and_no_double_read(self):
+        import collector
+
+        now_bkk = BANGKOK_TZ.localize(datetime(2026, 11, 20, 9, 40, 0))
+        ok_res = [{"type": "ok", "response": {"result": {"cols": [], "rows": [], "affected_row_count": 123}}}]
+        with patch("collector.execute_pipeline", return_value=ok_res) as mock_ep:
+            deleted = collector.prune_old_intraday_snapshots("https://db.turso.io/v2/pipeline", "tok", now_bkk=now_bkk)
+
+        self.assertEqual(deleted, 369)
+        self.assertEqual(mock_ep.call_count, 3)
+        cutoffs = {}
+        for c in mock_ep.call_args_list:
+            reqs = c.kwargs["requests_list"]
+            # Only DELETE + close (no double-read SELECT COUNT(*))
+            self.assertEqual(len(reqs), 2)
+            self.assertEqual(reqs[1], {"type": "close"})
+            sql = reqs[0]["stmt"]["sql"]
+            self.assertTrue(sql.startswith("DELETE FROM "))
+            tbl = sql.split()[2]
+            cutoffs[tbl] = reqs[0]["stmt"]["args"][0]["value"]
+            self.assertIs(c.kwargs.get("retry_on_read_timeout"), False)
+
+        # 14 days for options_snapshots, 90 days for futures_snapshots and spot_snapshots
+        self.assertEqual(cutoffs["options_snapshots"], "2026-11-06 00:00:00")
+        self.assertEqual(cutoffs["futures_snapshots"], "2026-08-22 00:00:00")
+        self.assertEqual(cutoffs["spot_snapshots"], "2026-08-22 00:00:00")
+
+    def test_query_turso_intraday_stats_avoids_full_day_count(self):
+        import sqlite3
+        from collector import DDL_STATEMENTS, query_turso_intraday_stats
+
+        with patch("collector.query_turso_pipeline", return_value=[]) as mock_q:
+            query_turso_intraday_stats("https://db.turso.io/v2/pipeline", "tok", "2026-11-20")
+
+        stmts = [r["stmt"] for r in mock_q.call_args[0][2] if r["type"] == "execute"]
+        fut_sql = stmts[2]["sql"]
+        opt_sql = stmts[4]["sql"]
+        self.assertNotIn("COUNT(*)", fut_sql.upper())
+        self.assertNotIn("COUNT(*)", opt_sql.upper())
+        self.assertIn("LIMIT 1", fut_sql.upper())
+        self.assertIn("LIMIT 1", opt_sql.upper())
+
+        conn = sqlite3.connect(":memory:")
+        for stmt in DDL_STATEMENTS:
+            conn.execute(stmt)
+        plan_fut = " ".join(str(r) for r in conn.execute(f"EXPLAIN QUERY PLAN {fut_sql}", ("2026-11-20", "2026-11-21", "2026-11-20", "2026-11-21")).fetchall())
+        plan_opt = " ".join(str(r) for r in conn.execute(f"EXPLAIN QUERY PLAN {opt_sql}", ("2026-11-20", "2026-11-21", "2026-11-20", "2026-11-21")).fetchall())
+        self.assertIn("idx_futures_snapshots_captured", plan_fut)
+        self.assertIn("idx_options_snapshots_captured", plan_opt)
+
+    def test_r2_mutating_pipelines_disable_read_timeout_retry(self):
+        import collector
+
+        with patch("collector.execute_pipeline", return_value=[{"type": "ok"}]) as mock_ep:
+            collector.record_intraday_tick_error("https://db.turso.io/v2/pipeline", "tok", "2026-11-20", "2026-11-20 10:00:00", "MORNING", "Err", "msg")
+            collector.record_telegram_notification("https://db.turso.io/v2/pipeline", "tok", "2026-11-20", "MORNING_OPEN", "2026-11-20 10:00:00")
+
+        self.assertEqual(mock_ep.call_count, 2)
+        for c in mock_ep.call_args_list:
+            self.assertIs(c.kwargs.get("retry_on_read_timeout"), False)
+
+        pre_res = [
+            {"type": "ok", "response": {"result": {"cols": [{"name": "cnt"}], "rows": [[{"type": "integer", "value": "1"}]]}}}
+            for _ in range(3)
+        ]
+        clean_res = [{"type": "ok"}] * 5 + [
+            {"type": "ok", "response": {"result": {"cols": [{"name": "COUNT(*)"}], "rows": [[{"type": "integer", "value": "0"}]]}}}
+            for _ in range(3)
+        ]
+        with patch("collector.execute_pipeline", side_effect=[pre_res, clean_res]) as mock_clean:
+            with self.assertRaises(SystemExit):
+                collector.run_clean_db("https://db.turso.io/v2/pipeline", "tok")
+        self.assertIs(mock_clean.call_args_list[1].kwargs.get("retry_on_read_timeout"), False)
 
 
 if __name__ == "__main__":

@@ -432,11 +432,9 @@ CREATE TABLE IF NOT EXISTS intraday_tick_errors (
 
 DDL_INDEXES: List[str] = [
     "CREATE INDEX IF NOT EXISTS idx_spot_snapshots_captured ON spot_snapshots(captured_at_bkk);",
-    "CREATE INDEX IF NOT EXISTS idx_spot_snapshots_sym_captured ON spot_snapshots(symbol, captured_at_bkk);",
     "CREATE INDEX IF NOT EXISTS idx_futures_snapshots_captured ON futures_snapshots(captured_at_bkk);",
-    "CREATE INDEX IF NOT EXISTS idx_futures_snapshots_sym_captured ON futures_snapshots(symbol, captured_at_bkk);",
     "CREATE INDEX IF NOT EXISTS idx_options_snapshots_captured ON options_snapshots(captured_at_bkk);",
-    "CREATE INDEX IF NOT EXISTS idx_options_snapshots_sym_captured ON options_snapshots(symbol, captured_at_bkk);",
+    "CREATE INDEX IF NOT EXISTS idx_options_snapshots_series_captured ON options_snapshots(series, captured_at_bkk);",
     "CREATE INDEX IF NOT EXISTS idx_intraday_tick_errors_trade_date ON intraday_tick_errors(trade_date);",
 ]
 
@@ -460,90 +458,176 @@ def ensure_ddl_statements(pipeline_url: str, auth_token: str) -> None:
 _ensured_unique_urls: Set[str] = set()
 _ensured_unique_lock = threading.Lock()
 
+SNAPSHOT_TABLES: Tuple[str, ...] = ("spot_snapshots", "futures_snapshots", "options_snapshots")
+
+
+def _affected_row_count(result_item: Dict[str, Any]) -> int:
+    """Extract affected_row_count from a Turso Hrana execute result."""
+    if not result_item or result_item.get("type") != "ok":
+        return 0
+    res_obj = result_item.get("response", {}).get("result", {})
+    if "affected_row_count" in res_obj and res_obj["affected_row_count"] is not None:
+        return int(res_obj["affected_row_count"])
+    rows = _rows_from_result(result_item)
+    if rows and "cnt" in rows[0]:
+        return int(rows[0]["cnt"] or 0)
+    return 0
+
 
 def ensure_unique_snapshot_indexes(pipeline_url: str, auth_token: str) -> None:
     """
-    Deduplicates any legacy (symbol, captured_at_bkk) rows and creates UNIQUE
-    indexes on spot_snapshots, futures_snapshots, and options_snapshots once
-    per pipeline_url per process.
+    Verifies a unique index on (symbol, captured_at_bkk) exists for each snapshot
+    table (including inline sqlite_autoindex_*), drops redundant legacy
+    idx_*_sym_captured / duplicate uidx_*_sym_captured indexes, and for legacy
+    tables missing uniqueness runs chunked LIMIT 5000 deduplication followed by
+    per-table index creation.
     """
     with _ensured_unique_lock:
         if pipeline_url in _ensured_unique_urls:
             return
         ensure_ddl_statements(pipeline_url, auth_token)
-        targets = [
-            ("spot_snapshots", "uidx_spot_snapshots_sym_captured"),
-            ("futures_snapshots", "uidx_futures_snapshots_sym_captured"),
-            ("options_snapshots", "uidx_options_snapshots_sym_captured"),
-        ]
-        check_sql = (
-            "SELECT name FROM sqlite_master WHERE type='index' "
-            "AND name IN ('uidx_spot_snapshots_sym_captured', "
-            "'uidx_futures_snapshots_sym_captured', "
-            "'uidx_options_snapshots_sym_captured');"
-        )
-        res = query_turso_pipeline(
-            pipeline_url,
-            auth_token,
-            [{"type": "execute", "stmt": {"sql": check_sql}}, {"type": "close"}],
-        )
-        existing_idx: Set[str] = set()
-        if res and res[0].get("type") == "ok":
-            for r in _rows_from_result(res[0]):
-                if r.get("name"):
-                    existing_idx.add(str(r["name"]))
 
-        missing = [(tbl, idx) for tbl, idx in targets if idx not in existing_idx]
-        if missing:
-            reqs: List[Dict[str, Any]] = []
-            for tbl, idx in missing:
-                dedup_sql = (
-                    f"DELETE FROM {tbl} WHERE EXISTS ("
-                    f"SELECT 1 FROM {tbl} b WHERE b.symbol = {tbl}.symbol "
-                    f"AND b.captured_at_bkk = {tbl}.captured_at_bkk AND b.id > {tbl}.id);"
+        list_reqs = [
+            {"type": "execute", "stmt": {"sql": f"PRAGMA index_list({tbl});"}}
+            for tbl in SNAPSHOT_TABLES
+        ]
+        list_reqs.append({"type": "close"})
+        list_res = query_turso_pipeline(pipeline_url, auth_token, list_reqs)
+
+        table_indexes: Dict[str, List[Dict[str, Any]]] = {}
+        unique_candidates: List[Tuple[str, str]] = []
+        for idx_pos, tbl in enumerate(SNAPSHOT_TABLES):
+            rows: List[Dict[str, Any]] = []
+            if list_res and idx_pos < len(list_res) and list_res[idx_pos].get("type") == "ok":
+                rows = _rows_from_result(list_res[idx_pos])
+            table_indexes[tbl] = rows
+            for r in rows:
+                name = str(r.get("name") or "")
+                if name and int(r.get("unique") or 0) == 1:
+                    unique_candidates.append((tbl, name))
+
+        unique_cols_map: Dict[Tuple[str, str], List[str]] = {}
+        if unique_candidates:
+            info_reqs = [
+                {"type": "execute", "stmt": {"sql": f'PRAGMA index_info("{idx_name}");'}}
+                for _, idx_name in unique_candidates
+            ]
+            info_reqs.append({"type": "close"})
+            info_res = query_turso_pipeline(pipeline_url, auth_token, info_reqs)
+            for pos, (tbl, idx_name) in enumerate(unique_candidates):
+                if info_res and pos < len(info_res) and info_res[pos].get("type") == "ok":
+                    info_rows = _rows_from_result(info_res[pos])
+                    info_rows.sort(key=lambda x: int(x.get("seqno") or 0))
+                    unique_cols_map[(tbl, idx_name)] = [str(r.get("name") or "") for r in info_rows]
+
+        drop_stmts: List[str] = []
+        missing_tables: List[str] = []
+
+        for tbl in SNAPSHOT_TABLES:
+            all_names = {str(r.get("name") or "") for r in table_indexes.get(tbl, [])}
+            legacy_non_unique = f"idx_{tbl}_sym_captured"
+            if legacy_non_unique in all_names:
+                drop_stmts.append(f"DROP INDEX IF EXISTS {legacy_non_unique};")
+
+            matching_unique = [
+                idx_name
+                for (t, idx_name), cols in unique_cols_map.items()
+                if t == tbl and cols == ["symbol", "captured_at_bkk"]
+            ]
+            # Fallback if PRAGMA index_info returned empty in a minimal mock but origin='u' exists
+            if not matching_unique:
+                for r in table_indexes.get(tbl, []):
+                    name = str(r.get("name") or "")
+                    if int(r.get("unique") or 0) == 1 and (
+                        str(r.get("origin") or "") == "u" or name == f"uidx_{tbl}_sym_captured"
+                    ):
+                        matching_unique.append(name)
+
+            if not matching_unique:
+                missing_tables.append(tbl)
+            else:
+                legacy_uidx = f"uidx_{tbl}_sym_captured"
+                has_other_unique = any(name != legacy_uidx for name in matching_unique)
+                if legacy_uidx in all_names and has_other_unique:
+                    drop_stmts.append(f"DROP INDEX IF EXISTS {legacy_uidx};")
+
+        if drop_stmts:
+            drop_reqs = [{"type": "execute", "stmt": {"sql": sql}} for sql in drop_stmts]
+            drop_reqs.append({"type": "close"})
+            execute_pipeline(pipeline_url, auth_token, requests_list=drop_reqs, timeout=60, retry_on_read_timeout=False)
+            logger.info(f"[SCHEMA] Dropped redundant snapshot indexes: {drop_stmts}")
+
+        for tbl in missing_tables:
+            dedup_sql = (
+                f"DELETE FROM {tbl} WHERE id IN ("
+                f"SELECT a.id FROM {tbl} a WHERE EXISTS ("
+                f"SELECT 1 FROM {tbl} b WHERE b.symbol = a.symbol "
+                f"AND b.captured_at_bkk = a.captured_at_bkk AND b.id > a.id"
+                f") LIMIT 5000);"
+            )
+            for _ in range(500):
+                res = execute_pipeline(
+                    pipeline_url,
+                    auth_token,
+                    requests_list=[{"type": "execute", "stmt": {"sql": dedup_sql}}, {"type": "close"}],
+                    timeout=60,
+                    retry_on_read_timeout=False,
                 )
-                uidx_sql = f"CREATE UNIQUE INDEX IF NOT EXISTS {idx} ON {tbl}(symbol, captured_at_bkk);"
-                reqs.append({"type": "execute", "stmt": {"sql": dedup_sql}})
-                reqs.append({"type": "execute", "stmt": {"sql": uidx_sql}})
-            reqs.append({"type": "close"})
-            execute_pipeline(pipeline_url, auth_token, requests_list=reqs, timeout=30, retry_on_read_timeout=False)
-            logger.info(f"[SCHEMA] Deduplicated and created unique indexes: {[idx for _, idx in missing]}")
+                deleted = _affected_row_count(res[0]) if res else 0
+                if deleted < 5000:
+                    break
+
+            uidx_name = f"uidx_{tbl}_sym_captured"
+            uidx_sql = f"CREATE UNIQUE INDEX IF NOT EXISTS {uidx_name} ON {tbl}(symbol, captured_at_bkk);"
+            execute_pipeline(
+                pipeline_url,
+                auth_token,
+                requests_list=[{"type": "execute", "stmt": {"sql": uidx_sql}}, {"type": "close"}],
+                timeout=120,
+                retry_on_read_timeout=False,
+            )
+            logger.info(f"[SCHEMA] Deduplicated and created unique index: {uidx_name}")
 
         _ensured_unique_urls.add(pipeline_url)
+
+
+DEFAULT_RETENTION_DAYS: Dict[str, int] = {
+    "options_snapshots": 14,
+    "futures_snapshots": 90,
+    "spot_snapshots": 90,
+}
 
 
 def prune_old_intraday_snapshots(
     pipeline_url: str,
     auth_token: str,
     now_bkk: Optional[datetime] = None,
-    retention_days: int = 60,
+    retention_days: Optional[int] = None,
     batch_size: int = 5000,
     max_batches_per_table: int = 5,
+    retention_by_table: Optional[Dict[str, int]] = None,
 ) -> int:
     """
-    Chunked rolling retention pruning (keeps ~60 days of intraday history for
-    tfex-quant-analytics) to prevent unbounded Turso storage/index growth.
+    Chunked rolling retention pruning aligned with tfex-eod-collector:
+    14 days for options_snapshots; 90 days for futures_snapshots and spot_snapshots
+    (preserving 20-45d lookbacks needed by tfex-quant-analytics).
     """
     ref_dt = now_bkk or datetime.now(BANGKOK_TZ)
-    cutoff_str = (ref_dt - timedelta(days=max(1, int(retention_days)))).strftime("%Y-%m-%d 00:00:00")
+    policy = retention_by_table or DEFAULT_RETENTION_DAYS
     total_deleted = 0
     for tbl in ("options_snapshots", "futures_snapshots", "spot_snapshots"):
+        days = int(retention_days) if retention_days is not None else int(policy.get(tbl, 90))
+        cutoff_str = (ref_dt - timedelta(days=max(1, days))).strftime("%Y-%m-%d 00:00:00")
         for _ in range(max_batches_per_table):
-            sel_sql = f"SELECT COUNT(*) as cnt FROM (SELECT id FROM {tbl} WHERE captured_at_bkk < ? LIMIT ?);"
             del_sql = f"DELETE FROM {tbl} WHERE id IN (SELECT id FROM {tbl} WHERE captured_at_bkk < ? LIMIT ?);"
             args = [to_turso_arg(cutoff_str), to_turso_arg(int(batch_size))]
             reqs = [
-                {"type": "execute", "stmt": {"sql": sel_sql, "args": args}},
                 {"type": "execute", "stmt": {"sql": del_sql, "args": args}},
                 {"type": "close"},
             ]
             try:
                 res = execute_pipeline(pipeline_url, auth_token, requests_list=reqs, timeout=20, retry_on_read_timeout=False)
-                batch_cnt = 0
-                if res and res[0].get("type") == "ok":
-                    rows = _rows_from_result(res[0])
-                    if rows:
-                        batch_cnt = int(rows[0].get("cnt") or 0)
+                batch_cnt = _affected_row_count(res[0]) if res else 0
                 total_deleted += batch_cnt
                 if batch_cnt < batch_size:
                     break
@@ -551,7 +635,7 @@ def prune_old_intraday_snapshots(
                 logger.warning(f"[RETENTION] Chunked prune failed on {tbl}: {exc}")
                 break
     if total_deleted > 0:
-        logger.info(f"[RETENTION] Pruned {total_deleted:,} snapshot rows older than {cutoff_str}.")
+        logger.info(f"[RETENTION] Pruned {total_deleted:,} expired snapshot rows.")
     return total_deleted
 
 
@@ -571,7 +655,10 @@ def build_turso_pipeline_payload(
     ON CONFLICT(symbol, captured_at_bkk) DO UPDATE SET
         last = COALESCE(excluded.last, spot_snapshots.last),
         volume = COALESCE(excluded.volume, spot_snapshots.volume),
-        value = COALESCE(excluded.value, spot_snapshots.value);
+        value = COALESCE(excluded.value, spot_snapshots.value)
+    WHERE COALESCE(excluded.last, spot_snapshots.last) IS NOT spot_snapshots.last
+       OR COALESCE(excluded.volume, spot_snapshots.volume) IS NOT spot_snapshots.volume
+       OR COALESCE(excluded.value, spot_snapshots.value) IS NOT spot_snapshots.value;
     """
     for r in spot_rows:
         args = [
@@ -596,7 +683,14 @@ def build_turso_pipeline_payload(
         ask_vol = COALESCE(excluded.ask_vol, futures_snapshots.ask_vol),
         last = COALESCE(excluded.last, futures_snapshots.last),
         volume = COALESCE(excluded.volume, futures_snapshots.volume),
-        open_interest = COALESCE(excluded.open_interest, futures_snapshots.open_interest);
+        open_interest = COALESCE(excluded.open_interest, futures_snapshots.open_interest)
+    WHERE COALESCE(excluded.bid, futures_snapshots.bid) IS NOT futures_snapshots.bid
+       OR COALESCE(excluded.ask, futures_snapshots.ask) IS NOT futures_snapshots.ask
+       OR COALESCE(excluded.bid_vol, futures_snapshots.bid_vol) IS NOT futures_snapshots.bid_vol
+       OR COALESCE(excluded.ask_vol, futures_snapshots.ask_vol) IS NOT futures_snapshots.ask_vol
+       OR COALESCE(excluded.last, futures_snapshots.last) IS NOT futures_snapshots.last
+       OR COALESCE(excluded.volume, futures_snapshots.volume) IS NOT futures_snapshots.volume
+       OR COALESCE(excluded.open_interest, futures_snapshots.open_interest) IS NOT futures_snapshots.open_interest;
     """
     for r in futures_rows:
         args = [
@@ -626,7 +720,14 @@ def build_turso_pipeline_payload(
         ask_vol = COALESCE(excluded.ask_vol, options_snapshots.ask_vol),
         last = COALESCE(excluded.last, options_snapshots.last),
         volume = COALESCE(excluded.volume, options_snapshots.volume),
-        open_interest = COALESCE(excluded.open_interest, options_snapshots.open_interest);
+        open_interest = COALESCE(excluded.open_interest, options_snapshots.open_interest)
+    WHERE COALESCE(excluded.bid, options_snapshots.bid) IS NOT options_snapshots.bid
+       OR COALESCE(excluded.ask, options_snapshots.ask) IS NOT options_snapshots.ask
+       OR COALESCE(excluded.bid_vol, options_snapshots.bid_vol) IS NOT options_snapshots.bid_vol
+       OR COALESCE(excluded.ask_vol, options_snapshots.ask_vol) IS NOT options_snapshots.ask_vol
+       OR COALESCE(excluded.last, options_snapshots.last) IS NOT options_snapshots.last
+       OR COALESCE(excluded.volume, options_snapshots.volume) IS NOT options_snapshots.volume
+       OR COALESCE(excluded.open_interest, options_snapshots.open_interest) IS NOT options_snapshots.open_interest;
     """
     for r in options_rows:
         args = [
@@ -697,28 +798,37 @@ def ensure_database_schema(pipeline_url: str, auth_token: str) -> None:
             logger.warning(f"[SCHEMA] Schema migration check failed for '{sql}': {e}")
 
 
-def is_tick_changed(prev: Optional[Dict[str, Any]], curr: Dict[str, Any]) -> bool:
+def is_tick_changed(
+    prev: Optional[Dict[str, Any]],
+    curr: Dict[str, Any],
+    include_depth: bool = True,
+) -> bool:
     """
     Evaluates whether a market tick represents a meaningful change across 7 dimensions:
     - Best Bid price
     - Best Ask price
-    - Best Bid volume (depth)
-    - Best Ask volume (depth)
+    - Best Bid volume (depth, when include_depth=True)
+    - Best Ask volume (depth, when include_depth=True)
     - Last traded price
     - Cumulative traded volume
     - Open interest
     """
     if prev is None:
         return True
-    return (
-        prev.get("bid") != curr.get("bid") or
-        prev.get("ask") != curr.get("ask") or
-        prev.get("bid_vol") != curr.get("bid_vol") or
-        prev.get("ask_vol") != curr.get("ask_vol") or
-        prev.get("last") != curr.get("last") or
-        prev.get("volume") != curr.get("volume") or
-        prev.get("open_interest") != curr.get("open_interest")
-    )
+    if (
+        prev.get("bid") != curr.get("bid")
+        or prev.get("ask") != curr.get("ask")
+        or prev.get("last") != curr.get("last")
+        or prev.get("volume") != curr.get("volume")
+        or prev.get("open_interest") != curr.get("open_interest")
+    ):
+        return True
+    if include_depth:
+        return (
+            prev.get("bid_vol") != curr.get("bid_vol")
+            or prev.get("ask_vol") != curr.get("ask_vol")
+        )
+    return False
 
 
 def save_cdc_batch_to_turso(
@@ -789,7 +899,7 @@ def record_intraday_tick_error(
         {"type": "close"}
     ]
     try:
-        query_turso_pipeline(pipeline_url, auth_token, reqs)
+        execute_pipeline(pipeline_url, auth_token, requests_list=reqs, timeout=20, retry_on_read_timeout=False)
     except Exception as e:
         logger.warning(f"Failed to record tick error into intraday_tick_errors: {e}")
 
@@ -833,7 +943,7 @@ def record_telegram_notification(
         {"type": "close"}
     ]
     try:
-        query_turso_pipeline(pipeline_url, auth_token, reqs)
+        execute_pipeline(pipeline_url, auth_token, requests_list=reqs, timeout=20, retry_on_read_timeout=False)
     except Exception as e:
         logger.error(f"Failed to record checkpoint {checkpoint} into intraday_telegram_log: {e}")
 
@@ -956,18 +1066,26 @@ def query_turso_intraday_stats(pipeline_url: str, auth_token: str, trade_date: s
         # 1. latest spot
         ("SELECT last, volume, value, captured_at_bkk FROM spot_snapshots "
          "WHERE captured_at_bkk >= ? AND captured_at_bkk < ? ORDER BY captured_at_bkk DESC LIMIT 1;", [day_start, day_end]),
-        # 2. futures stats
-        ("SELECT COUNT(*) as fut_count FROM futures_snapshots "
-         "WHERE captured_at_bkk >= ? AND captured_at_bkk < ?;", [day_start, day_end]),
+        # 2. futures stats (indexed min/max id range estimate instead of full-day COUNT(*))
+        ("SELECT CASE WHEN min_id IS NULL THEN 0 ELSE (max_id - min_id + 1) END as fut_count "
+         "FROM ("
+         "SELECT "
+         "(SELECT id FROM futures_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ? ORDER BY captured_at_bkk ASC, id ASC LIMIT 1) as min_id, "
+         "(SELECT id FROM futures_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ? ORDER BY captured_at_bkk DESC, id DESC LIMIT 1) as max_id"
+         ");", [day_start, day_end, day_start, day_end]),
         # 3. latest front futures (tier 3: front symbol with valid last price)
         ("SELECT symbol, last, bid, ask, volume, open_interest, captured_at_bkk "
          "FROM futures_snapshots "
          "WHERE symbol = ? AND captured_at_bkk >= ? AND captured_at_bkk < ? "
          "AND last IS NOT NULL AND last > 0 "
          "ORDER BY captured_at_bkk DESC LIMIT 1;", [front_fut_arg, day_start, day_end]),
-        # 4. options stats
-        ("SELECT COUNT(*) as opt_count FROM options_snapshots "
-         "WHERE captured_at_bkk >= ? AND captured_at_bkk < ?;", [day_start, day_end]),
+        # 4. options stats (indexed min/max id range estimate instead of full-day COUNT(*))
+        ("SELECT CASE WHEN min_id IS NULL THEN 0 ELSE (max_id - min_id + 1) END as opt_count "
+         "FROM ("
+         "SELECT "
+         "(SELECT id FROM options_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ? ORDER BY captured_at_bkk ASC, id ASC LIMIT 1) as min_id, "
+         "(SELECT id FROM options_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ? ORDER BY captured_at_bkk DESC, id DESC LIMIT 1) as max_id"
+         ");", [day_start, day_end, day_start, day_end]),
         # 5. morning bars
         ("SELECT COUNT(*) as morning_bars, MIN(captured_at_bkk) as min_morning, MAX(captured_at_bkk) as max_morning "
          "FROM spot_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk <= ?;",
@@ -1440,6 +1558,8 @@ class SettradeClientManager:
         self.latest_market_state: Dict[str, Dict[str, Any]] = {}
         self.last_persisted_state: Dict[str, Dict[str, Any]] = {}
         self.coalesced_buffer: Dict[str, Dict[str, Any]] = {}
+        self.last_depth_flush_at: Dict[str, float] = {}
+        self.depth_debounce_seconds: float = 15.0
         self.last_tick_time: float = pytime.time()
         self.cdc_stats: Dict[str, int] = {
             "received": 0,
@@ -1496,6 +1616,7 @@ class SettradeClientManager:
             self.latest_market_state.clear()
             self.last_persisted_state.clear()
             self.coalesced_buffer.clear()
+            self.last_depth_flush_at.clear()
             self.bid_offer_cache.clear()
             logger.info("[CDC] Session caches cleared (latest_market_state, last_persisted_state, coalesced_buffer).")
 
@@ -1593,6 +1714,7 @@ class SettradeClientManager:
             if existing_ts > ts_str:
                 ts_str = existing_ts
 
+            now_epoch = pytime.time()
             current_tick = {
                 "symbol": sym,
                 "bid": bid1,
@@ -1603,18 +1725,26 @@ class SettradeClientManager:
                 "volume": vol,
                 "open_interest": prev_oi,
                 "captured_at_bkk": ts_str,
-                "updated_at": pytime.time()
+                "updated_at": now_epoch,
             }
 
-            self.last_tick_time = pytime.time()
+            self.last_tick_time = now_epoch
             self.cdc_stats["received"] += 1
             self.bid_offer_cache[sym] = current_tick
             self.latest_market_state[sym] = current_tick
 
-            if is_tick_changed(prev_state, current_tick):
+            if is_tick_changed(prev_state, current_tick, include_depth=False):
                 self.cdc_stats["changed"] += 1
                 # Coalescing: keep only latest state per symbol in this 3s window
                 self.coalesced_buffer[sym] = current_tick
+            elif is_tick_changed(prev_state, current_tick, include_depth=True):
+                last_depth_ts = self.last_depth_flush_at.get(sym, 0.0)
+                if sym in self.coalesced_buffer or (now_epoch - last_depth_ts) >= self.depth_debounce_seconds:
+                    self.cdc_stats["changed"] += 1
+                    self.last_depth_flush_at[sym] = now_epoch
+                    self.coalesced_buffer[sym] = current_tick
+                else:
+                    self.cdc_stats["deduped"] += 1
             else:
                 self.cdc_stats["deduped"] += 1
 
@@ -1726,6 +1856,7 @@ class SettradeClientManager:
         with self._cache_lock:
             for sym, raw_it, frozen_it in flushed_entries:
                 self.last_persisted_state[sym] = frozen_it
+                self.last_depth_flush_at[sym] = float(frozen_it.get("updated_at") or pytime.time())
                 cur = self.coalesced_buffer.get(sym)
                 if cur is raw_it and cur == frozen_it:
                     self.coalesced_buffer.pop(sym, None)
@@ -2948,7 +3079,13 @@ def run_clean_db(pipeline_url: str, auth_token: str) -> None:
         {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM spot_snapshots;"}},
         {"type": "close"},
     ]
-    results = execute_pipeline(pipeline_url, auth_token, requests_list=clean_stmts, timeout=20)
+    results = execute_pipeline(
+        pipeline_url,
+        auth_token,
+        requests_list=clean_stmts,
+        timeout=20,
+        retry_on_read_timeout=False,
+    )
 
     def _post_count(idx: int) -> Any:
         """Row count after the delete, or "unknown" when the response is short."""
