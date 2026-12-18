@@ -2184,6 +2184,164 @@ class TestQuotaOptimizationFixes(unittest.TestCase):
                 collector.run_clean_db("https://db.turso.io/v2/pipeline", "tok")
         self.assertIs(mock_clean.call_args_list[1].kwargs.get("retry_on_read_timeout"), False)
 
+    def test_qta05_refresh_options_quotes_does_not_bypass_depth_debounce(self):
+        mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
+        mgr.market_data = MagicMock()
+        # last_persisted_state has older depth; latest_market_state has a debounced depth-only update
+        mgr.last_persisted_state["S50Z26C920"] = {
+            "symbol": "S50Z26C920",
+            "bid": 15.0, "ask": 15.5, "bid_vol": 10.0, "ask_vol": 10.0,
+            "last": 15.2, "volume": 40.0, "open_interest": 100.0,
+            "captured_at_bkk": "2026-11-20 10:00:00",
+        }
+        mgr.latest_market_state["S50Z26C920"] = {
+            "symbol": "S50Z26C920",
+            "bid": 15.0, "ask": 15.5, "bid_vol": 25.0, "ask_vol": 30.0,
+            "last": 15.2, "volume": 40.0, "open_interest": 100.0,
+            "captured_at_bkk": "2026-11-20 10:00:04",
+        }
+
+        # REST returns identical last/volume/OI -> must NOT bypass depth debounce
+        mgr.market_data.get_quote_symbol.return_value = {
+            "last": 15.2, "total_volume": 40, "open_interest": 100
+        }
+        res_same = mgr.refresh_options_quotes(max_workers=1, max_rps=100.0)
+        self.assertEqual(res_same["buffered"], 0)
+        self.assertNotIn("S50Z26C920", mgr.coalesced_buffer)
+
+        # REST returns changed last -> MUST buffer immediately
+        mgr.market_data.get_quote_symbol.return_value = {
+            "last": 15.5, "total_volume": 41, "open_interest": 100
+        }
+        res_changed = mgr.refresh_options_quotes(max_workers=1, max_rps=100.0)
+        self.assertEqual(res_changed["buffered"], 1)
+        self.assertIn("S50Z26C920", mgr.coalesced_buffer)
+
+    def test_qta06_workflow_has_concurrency_guard(self):
+        import os
+
+        wf_path = os.path.join(os.path.dirname(__file__), ".github", "workflows", "collect_tfex.yml")
+        with open(wf_path, "r", encoding="utf-8") as fh:
+            content = fh.read()
+        self.assertIn("concurrency:", content)
+        self.assertIn("group: collect-tfex-intraday", content)
+        self.assertIn("cancel-in-progress: false", content)
+
+    def test_qta07_ddl_omits_autoincrement_and_generates_monotonic_ids(self):
+        import sqlite3
+        from collector import DDL_STATEMENTS
+
+        for stmt in DDL_STATEMENTS:
+            self.assertNotIn("AUTOINCREMENT", stmt.upper())
+
+        conn = sqlite3.connect(":memory:")
+        for stmt in DDL_STATEMENTS:
+            conn.execute(stmt)
+
+        # sqlite_sequence should not exist when AUTOINCREMENT is omitted
+        seq_tables = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+        ).fetchall()
+        self.assertEqual(seq_tables, [])
+
+        conn.execute(
+            "INSERT INTO futures_snapshots (captured_at_bkk, symbol, last) VALUES (?, ?, ?)",
+            ("2026-11-20 10:00:00", "S50Z26", 920.0),
+        )
+        conn.execute(
+            "INSERT INTO futures_snapshots (captured_at_bkk, symbol, last) VALUES (?, ?, ?)",
+            ("2026-11-20 10:01:00", "S50Z26", 920.5),
+        )
+        ids = [r[0] for r in conn.execute("SELECT id FROM futures_snapshots ORDER BY id ASC").fetchall()]
+        self.assertEqual(ids, [1, 2])
+
+    def test_qta08_pipeline_payload_chunking_bounds_batch_size(self):
+        import collector
+
+        fut_rows = [
+            {
+                "captured_at_bkk": "2026-11-20 10:00:00",
+                "symbol": f"S50Z2{i}",
+                "bid": 920.0, "ask": 920.5, "bid_vol": 10.0, "ask_vol": 10.0,
+                "last": 920.2, "volume": 100.0, "open_interest": 500.0,
+            }
+            for i in range(5)
+        ]
+        opt_rows = [
+            {
+                "captured_at_bkk": "2026-11-20 10:00:00",
+                "symbol": f"S50Z26C{700 + i * 5}",
+                "series": "Z26",
+                "strike": float(700 + i * 5),
+                "option_type": "C",
+                "bid": 10.0, "ask": 10.5, "bid_vol": 5.0, "ask_vol": 5.0,
+                "last": 10.2, "volume": 20.0, "open_interest": 50.0,
+            }
+            for i in range(250)
+        ]
+
+        with patch("collector.ensure_ddl_statements"), \
+             patch("collector.execute_turso_pipeline") as mock_exec:
+            collector.save_cdc_batch_to_turso(
+                "https://db.turso.io/v2/pipeline", "tok", fut_rows, opt_rows
+            )
+
+        self.assertEqual(mock_exec.call_count, 3)
+        insert_counts = []
+        for call in mock_exec.call_args_list:
+            reqs = call.args[2]["requests"]
+            self.assertEqual(reqs[0]["stmt"]["sql"], "BEGIN;")
+            self.assertEqual(reqs[-2]["stmt"]["sql"], "COMMIT;")
+            self.assertEqual(reqs[-1], {"type": "close"})
+            insert_counts.append(len(reqs) - 3)
+        self.assertEqual(insert_counts, [100, 100, 55])
+
+    def test_qta08_baseline_bounds_heartbeat_writes_and_updates_last_depth_flush_at(self):
+        mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
+        now_epoch = 10000.0
+
+        # 1. Unchanged & recently persisted (60s ago) -> skipped on heartbeat, written on session checkpoint
+        fut_state = {
+            "symbol": "S50Z26", "bid": 920.0, "ask": 920.5, "bid_vol": 10.0, "ask_vol": 10.0,
+            "last": 920.2, "volume": 100.0, "open_interest": 500.0, "updated_at": now_epoch - 60.0,
+        }
+        mgr.latest_market_state["S50Z26"] = dict(fut_state)
+        mgr.last_persisted_state["S50Z26"] = dict(fut_state)
+
+        # 2. Depth-changed since last_persisted_state -> written on heartbeat
+        opt_changed = {
+            "symbol": "S50Z26C920", "bid": 15.0, "ask": 15.5, "bid_vol": 25.0, "ask_vol": 10.0,
+            "last": 15.2, "volume": 40.0, "open_interest": 100.0, "updated_at": now_epoch - 10.0,
+        }
+        mgr.latest_market_state["S50Z26C920"] = dict(opt_changed)
+        mgr.last_persisted_state["S50Z26C920"] = dict(opt_changed, bid_vol=10.0, updated_at=now_epoch - 60.0)
+
+        # 3. Unchanged tick values, but last_persisted_state is stale (>= 1800s ago) -> written on heartbeat
+        opt_stale_persist = {
+            "symbol": "S50Z26P920", "bid": 14.0, "ask": 14.5, "bid_vol": 5.0, "ask_vol": 5.0,
+            "last": 14.2, "volume": 10.0, "open_interest": 80.0, "updated_at": now_epoch - 100.0,
+        }
+        mgr.latest_market_state["S50Z26P920"] = dict(opt_stale_persist)
+        mgr.last_persisted_state["S50Z26P920"] = dict(opt_stale_persist, updated_at=now_epoch - 2000.0)
+
+        with patch("collector.pytime.time", return_value=now_epoch), \
+             patch("collector.save_cdc_batch_to_turso") as mock_save:
+            f_c, o_c = mgr.capture_baseline_snapshot(
+                "https://db.turso.io/v2/pipeline", "tok", "10:15_HEARTBEAT_30M"
+            )
+            self.assertEqual((f_c, o_c), (0, 2))
+            mock_save.assert_called_once()
+            self.assertEqual(mgr.last_depth_flush_at["S50Z26C920"], now_epoch)
+            self.assertEqual(mgr.last_depth_flush_at["S50Z26P920"], now_epoch)
+            self.assertNotIn("S50Z26", mgr.last_depth_flush_at)
+
+            # Session checkpoint writes all fresh symbols unconditionally and updates last_depth_flush_at
+            f_c2, o_c2 = mgr.capture_baseline_snapshot(
+                "https://db.turso.io/v2/pipeline", "tok", "12:30_MIDDAY_CLOSE"
+            )
+            self.assertEqual((f_c2, o_c2), (1, 2))
+            self.assertEqual(mgr.last_depth_flush_at["S50Z26"], now_epoch)
+
 
 if __name__ == "__main__":
     unittest.main()

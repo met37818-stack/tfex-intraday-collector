@@ -368,7 +368,7 @@ def extract_derivatives_data(raw: Dict[str, Any]) -> Dict[str, Optional[float]]:
 # ==============================================================================
 ddl_spot = """
 CREATE TABLE IF NOT EXISTS spot_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     captured_at_bkk TEXT NOT NULL,
     symbol TEXT NOT NULL,
     last REAL,
@@ -379,7 +379,7 @@ CREATE TABLE IF NOT EXISTS spot_snapshots (
 """
 ddl_futures = """
 CREATE TABLE IF NOT EXISTS futures_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     captured_at_bkk TEXT NOT NULL,
     symbol TEXT NOT NULL,
     bid REAL,
@@ -394,7 +394,7 @@ CREATE TABLE IF NOT EXISTS futures_snapshots (
 """
 ddl_options = """
 CREATE TABLE IF NOT EXISTS options_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     captured_at_bkk TEXT NOT NULL,
     symbol TEXT NOT NULL,
     series TEXT NOT NULL,
@@ -421,7 +421,7 @@ CREATE TABLE IF NOT EXISTS intraday_telegram_log (
 
 ddl_tick_errors = """
 CREATE TABLE IF NOT EXISTS intraday_tick_errors (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     trade_date TEXT NOT NULL,
     captured_at_bkk TEXT NOT NULL,
     session_name TEXT,
@@ -755,6 +755,40 @@ def build_turso_pipeline_payload(
     return {"requests": requests_list}
 
 
+TURSO_PIPELINE_BATCH_SIZE = 100
+BASELINE_SESSION_CHECKPOINTS: Set[str] = {
+    "09:45_MORNING_OPEN",
+    "12:30_MIDDAY_CLOSE",
+    "13:45_AFTERNOON_OPEN",
+    "16:55_EVENING_CLOSE",
+}
+
+
+def chunk_turso_pipeline_payloads(
+    spot_rows: List[Dict[str, Any]],
+    futures_rows: List[Dict[str, Any]],
+    options_rows: List[Dict[str, Any]],
+    batch_size: int = TURSO_PIPELINE_BATCH_SIZE,
+) -> List[Dict[str, Any]]:
+    """Splits snapshot rows into bounded Turso pipeline payloads of at most batch_size rows each."""
+    limit = max(1, int(batch_size))
+    tagged: List[Tuple[str, Dict[str, Any]]] = (
+        [("spot", r) for r in spot_rows]
+        + [("futures", r) for r in futures_rows]
+        + [("options", r) for r in options_rows]
+    )
+    if not tagged:
+        return []
+    payloads: List[Dict[str, Any]] = []
+    for i in range(0, len(tagged), limit):
+        chunk = tagged[i:i + limit]
+        s_chunk = [r for kind, r in chunk if kind == "spot"]
+        f_chunk = [r for kind, r in chunk if kind == "futures"]
+        o_chunk = [r for kind, r in chunk if kind == "options"]
+        payloads.append(build_turso_pipeline_payload(s_chunk, f_chunk, o_chunk))
+    return payloads
+
+
 def execute_turso_pipeline(pipeline_url: str, auth_token: str, payload: Dict[str, Any]) -> None:
     """
     Batch write adapter over tfex_common.turso.execute_pipeline().
@@ -836,17 +870,19 @@ def save_cdc_batch_to_turso(
     auth_token: str,
     futures_rows: List[Dict[str, Any]],
     options_rows: List[Dict[str, Any]],
-    spot_rows: Optional[List[Dict[str, Any]]] = None
+    spot_rows: Optional[List[Dict[str, Any]]] = None,
+    batch_size: int = TURSO_PIPELINE_BATCH_SIZE,
 ) -> None:
     if not futures_rows and not options_rows and not spot_rows:
         return
     ensure_ddl_statements(pipeline_url, auth_token)
-    payload = build_turso_pipeline_payload(
+    for payload in chunk_turso_pipeline_payloads(
         spot_rows or [],
         futures_rows,
-        options_rows
-    )
-    execute_turso_pipeline(pipeline_url, auth_token, payload)
+        options_rows,
+        batch_size=batch_size,
+    ):
+        execute_turso_pipeline(pipeline_url, auth_token, payload)
 
 
 # ==============================================================================
@@ -1870,34 +1906,63 @@ class SettradeClientManager:
         turso_token: str,
         checkpoint_name: str,
         max_stale_seconds: float = 1800.0,
+        force_all: Optional[bool] = None,
+        persist_stale_seconds: float = 1800.0,
     ) -> Tuple[int, int]:
         """
         Generates 100% of the baseline snapshot directly from in-memory state.
         Zero individual REST calls for options, staying 100% within Settrade rate limits!
+
+        At session boundary checkpoints (or when force_all=True), all fresh symbols
+        are persisted. At periodic heartbeats (force_all=False), only symbols that
+        are unpersisted, changed since last_persisted_state, or whose last persisted
+        state is older than persist_stale_seconds are written to Turso.
         """
         now_bkk = datetime.now(BANGKOK_TZ)
         ts_str = now_bkk.strftime("%Y-%m-%d %H:%M:%S")
         now_epoch = pytime.time()
+        write_all = (checkpoint_name in BASELINE_SESSION_CHECKPOINTS) if force_all is None else bool(force_all)
 
         with self._cache_lock:
-            cached_symbols = [
-                dict(v) for v in self.latest_market_state.values()
-                if v.get("updated_at") is None or (now_epoch - float(v["updated_at"])) <= max_stale_seconds
-            ]
+            cached_symbols: List[Dict[str, Any]] = []
+            for sym, v in self.latest_market_state.items():
+                if v.get("updated_at") is not None and (now_epoch - float(v["updated_at"])) > max_stale_seconds:
+                    continue
+                if not write_all:
+                    prev = self.last_persisted_state.get(sym)
+                    if prev is not None and not is_tick_changed(prev, v, include_depth=True):
+                        last_persisted_ts = prev.get("updated_at")
+                        if last_persisted_ts is None:
+                            last_persisted_ts = self.last_depth_flush_at.get(sym)
+                        if last_persisted_ts is not None and (now_epoch - float(last_persisted_ts)) < persist_stale_seconds:
+                            continue
+                cached_symbols.append(dict(v))
 
         if not cached_symbols:
-            logger.warning(f"[BASELINE SNAPSHOT] No fresh symbols in cache for checkpoint {checkpoint_name}.")
+            logger.warning(f"[BASELINE SNAPSHOT] No symbols eligible for checkpoint {checkpoint_name}.")
             return 0, 0
 
         futures_rows: List[Dict[str, Any]] = []
         options_rows: List[Dict[str, Any]] = []
+        written_rows: List[Dict[str, Any]] = []
         for it in cached_symbols:
+            before_count = len(futures_rows) + len(options_rows)
             self._append_snapshot_row(it, ts_str, futures_rows, options_rows)
+            if (len(futures_rows) + len(options_rows)) > before_count:
+                written_rows.append(it)
+
+        if not futures_rows and not options_rows:
+            return 0, 0
 
         save_cdc_batch_to_turso(turso_pipeline_url, turso_token, futures_rows, options_rows)
         with self._cache_lock:
-            for row in cached_symbols:
-                self.last_persisted_state[row["symbol"]] = dict(row)
+            for row in written_rows:
+                sym = row["symbol"]
+                persisted = dict(row)
+                persisted["captured_at_bkk"] = ts_str
+                persisted["updated_at"] = now_epoch
+                self.last_persisted_state[sym] = persisted
+                self.last_depth_flush_at[sym] = now_epoch
             self.cdc_stats["rows_written"] += (len(futures_rows) + len(options_rows))
 
         logger.info(
@@ -2026,7 +2091,7 @@ class SettradeClientManager:
                 ):
                     stats["updated"] += 1
 
-                if is_tick_changed(prev_state, updated):
+                if is_tick_changed(prev_state, updated, include_depth=False):
                     existing_ts = existing.get("captured_at_bkk") or ""
                     updated["captured_at_bkk"] = max(ts_str, existing_ts)
                     updated["updated_at"] = now_ts
@@ -2295,10 +2360,10 @@ def collect_and_save_snapshot(
         logger.warning(f"No records collected during tick at {timestamp_bkk_str}. Skipping Turso write.")
         raise RuntimeError(f"Zero records collected from Settrade Open API at {timestamp_bkk_str} (Possible API Outage/Timeout)")
 
-    # 4. Write to Turso via HTTP Pipeline
+    # 4. Write to Turso via HTTP Pipeline (chunked to bound per-request size)
     ensure_unique_snapshot_indexes(turso_pipeline_url, turso_token)
-    payload = build_turso_pipeline_payload(spot_snapshots, futures_snapshots, options_snapshots)
-    execute_turso_pipeline(turso_pipeline_url, turso_token, payload)
+    for payload in chunk_turso_pipeline_payloads(spot_snapshots, futures_snapshots, options_snapshots):
+        execute_turso_pipeline(turso_pipeline_url, turso_token, payload)
 
     return len(spot_snapshots), len(futures_snapshots), len(options_snapshots)
 
@@ -2831,14 +2896,19 @@ def run_session_worker(
             ts_minute_key = f"{loop_now.strftime('%Y%m%d')}_{h:02d}{m:02d}"
             if ts_minute_key not in triggered_baselines:
                 checkpoint_name = None
+                is_session_checkpoint = False
                 if h == 9 and m == 45:
                     checkpoint_name = "09:45_MORNING_OPEN"
+                    is_session_checkpoint = True
                 elif h == 12 and m == 30:
                     checkpoint_name = "12:30_MIDDAY_CLOSE"
+                    is_session_checkpoint = True
                 elif h == 13 and m == 45:
                     checkpoint_name = "13:45_AFTERNOON_OPEN"
+                    is_session_checkpoint = True
                 elif h == 16 and m == 55:
                     checkpoint_name = "16:55_EVENING_CLOSE"
+                    is_session_checkpoint = True
                 elif m in (15, 45):
                     in_market = (time(9, 45) <= loop_time <= time(12, 30)) or (time(13, 45) <= loop_time <= time(16, 55))
                     if in_market:
@@ -2848,7 +2918,10 @@ def run_session_worker(
                     triggered_baselines.add(ts_minute_key)
                     try:
                         f_c, o_c = settrade_mgr.capture_baseline_snapshot(
-                            turso_pipeline_url, turso_token, checkpoint_name
+                            turso_pipeline_url,
+                            turso_token,
+                            checkpoint_name,
+                            force_all=is_session_checkpoint,
                         )
                         logger.info(f"[BASELINE] Saved baseline {checkpoint_name}: {f_c} fut, {o_c} opt.")
                     except Exception as b_err:
