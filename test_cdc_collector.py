@@ -1303,7 +1303,7 @@ class TestMediumPriorityFixes(unittest.TestCase):
             "open_interest": 0,
         }
         fields = extract_derivatives_data(raw)
-        self.assertEqual(fields["bid"], 0.0)
+        self.assertIsNone(fields["bid"])
         self.assertEqual(fields["bid_vol"], 12.0)
         self.assertEqual(fields["ask_vol"], 34.0)
         self.assertEqual(fields["open_interest"], 0.0)
@@ -1471,9 +1471,12 @@ class TestLowPriorityFixes(unittest.TestCase):
             options_rows=[],
         )
         reqs = payload["requests"]
-        self.assertEqual(len(reqs), 2)
-        self.assertIn("INSERT INTO spot_snapshots", reqs[0]["stmt"]["sql"])
-        self.assertEqual(reqs[1], {"type": "close"})
+        self.assertEqual(len(reqs), 4)
+        self.assertEqual(reqs[0]["stmt"]["sql"], "BEGIN;")
+        self.assertIn("INSERT INTO spot_snapshots", reqs[1]["stmt"]["sql"])
+        self.assertIn("ON CONFLICT(symbol, captured_at_bkk)", reqs[1]["stmt"]["sql"])
+        self.assertEqual(reqs[2]["stmt"]["sql"], "COMMIT;")
+        self.assertEqual(reqs[3], {"type": "close"})
         for r in reqs:
             if r["type"] == "execute":
                 sql_upper = r["stmt"]["sql"].upper()
@@ -1565,8 +1568,10 @@ class TestLowPriorityFixes(unittest.TestCase):
             self.assertEqual(mock_exec.call_count, 2)
             for call in mock_exec.call_args_list:
                 payload = call[0][2]
-                self.assertEqual(len(payload["requests"]), 2)
-                self.assertIn("INSERT INTO futures_snapshots", payload["requests"][0]["stmt"]["sql"])
+                self.assertEqual(len(payload["requests"]), 4)
+                self.assertEqual(payload["requests"][0]["stmt"]["sql"], "BEGIN;")
+                self.assertIn("INSERT INTO futures_snapshots", payload["requests"][1]["stmt"]["sql"])
+                self.assertEqual(payload["requests"][2]["stmt"]["sql"], "COMMIT;")
         finally:
             collector._ensured_ddl_urls.clear()
 
@@ -1680,12 +1685,12 @@ class TestOptionsQuoteRefresh(unittest.TestCase):
         self.assertEqual(len(mgr.coalesced_buffer), 0)
         self.assertEqual(mgr.cdc_stats["changed"], changed_before)
 
-        # OI-only change updates latest_market_state without forcing an extra Turso write
+        # OI-only change is now tracked by is_tick_changed() and buffered for persistence
         quotes["S50Z26C920"] = {"last": 15.2, "total_volume": 42, "open_interest": 1300}
         res3 = mgr.refresh_options_quotes(max_workers=2, max_rps=100.0)
         self.assertEqual(res3["updated"], 1)
-        self.assertEqual(res3["buffered"], 0)
-        self.assertEqual(len(mgr.coalesced_buffer), 0)
+        self.assertEqual(res3["buffered"], 1)
+        self.assertIn("S50Z26C920", mgr.coalesced_buffer)
         self.assertEqual(mgr.latest_market_state["S50Z26C920"]["open_interest"], 1300.0)
 
     def test_refresh_handles_api_errors_and_none_safely(self):
@@ -1716,6 +1721,223 @@ class TestOptionsQuoteRefresh(unittest.TestCase):
         res_none = mgr.refresh_options_quotes(max_workers=2, max_rps=100.0)
         self.assertEqual(res_none["errors"], 0)
         self.assertEqual(res_none["buffered"], 0)
+
+
+class TestAuditHardeningFixes(unittest.TestCase):
+    """Adversarial & unit tests for F1-F13 audit hardening."""
+
+    def test_f2_patched_request_injects_default_timeout(self):
+        import collector
+
+        fake_sess = MagicMock()
+        with patch("collector._http_session", return_value=fake_sess):
+            collector._patched_request("GET", "https://example.com")
+        fake_sess.request.assert_called_once_with(
+            method="GET", url="https://example.com", timeout=(5.0, 15.0)
+        )
+
+    def test_f1_execute_turso_pipeline_disables_read_timeout_retry(self):
+        import collector
+
+        with patch("collector.execute_pipeline") as mock_ep:
+            collector.execute_turso_pipeline("https://db.turso.io/v2/pipeline", "tok", {"requests": [{"type": "close"}]})
+        mock_ep.assert_called_once()
+        self.assertIs(mock_ep.call_args.kwargs.get("retry_on_read_timeout"), False)
+
+    def test_f1_ensure_unique_snapshot_indexes_deduplicates_missing_indexes(self):
+        import collector
+
+        collector._ensured_unique_urls.clear()
+        collector._ensured_ddl_urls.add("https://db.turso.io/v2/pipeline")
+        try:
+            empty_res = [{"type": "ok", "response": {"result": {"cols": [{"name": "name"}], "rows": []}}}]
+            with patch("collector.query_turso_pipeline", return_value=empty_res), \
+                 patch("collector.execute_pipeline") as mock_ep:
+                collector.ensure_unique_snapshot_indexes("https://db.turso.io/v2/pipeline", "tok")
+            self.assertEqual(mock_ep.call_count, 1)
+            sqls = [r["stmt"]["sql"] for r in mock_ep.call_args.kwargs["requests_list"] if r["type"] == "execute"]
+            self.assertTrue(any("DELETE FROM spot_snapshots" in s for s in sqls))
+            self.assertTrue(any("CREATE UNIQUE INDEX IF NOT EXISTS uidx_options_snapshots_sym_captured" in s for s in sqls))
+        finally:
+            collector._ensured_unique_urls.clear()
+            collector._ensured_ddl_urls.discard("https://db.turso.io/v2/pipeline")
+
+    def test_f3_baseline_copies_last_persisted_and_filters_stale_ticks(self):
+        mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
+        now_epoch = time.time()
+        mgr.latest_market_state["S50Z26"] = {
+            "symbol": "S50Z26",
+            "bid": 920.0,
+            "ask": 920.5,
+            "last": 920.2,
+            "volume": 100.0,
+            "updated_at": now_epoch,
+        }
+        mgr.latest_market_state["S50Z26C950"] = {
+            "symbol": "S50Z26C950",
+            "bid": 10.0,
+            "ask": 10.5,
+            "last": 10.2,
+            "volume": 5.0,
+            "updated_at": now_epoch - 3600.0,  # stale (> 1800s)
+        }
+        with patch("collector.save_cdc_batch_to_turso") as mock_save:
+            f_c, o_c = mgr.capture_baseline_snapshot("https://db/v2/pipeline", "tok", "TEST_CP")
+        self.assertEqual((f_c, o_c), (1, 0))
+        mock_save.assert_called_once()
+        self.assertIsNot(mgr.last_persisted_state["S50Z26"], mgr.latest_market_state["S50Z26"])
+
+    def test_f4_refresh_options_quotes_never_regresses_timestamp(self):
+        mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
+        mgr.market_data = MagicMock()
+        mgr.market_data.get_quote_symbol.return_value = {"last": 16.0, "total_volume": 50, "open_interest": 100}
+        mgr.latest_market_state["S50Z26C920"] = {
+            "symbol": "S50Z26C920",
+            "bid": 15.0,
+            "ask": 15.5,
+            "bid_vol": 10.0,
+            "ask_vol": 10.0,
+            "last": 15.0,
+            "volume": 40.0,
+            "open_interest": 90.0,
+            "captured_at_bkk": "2099-01-01 10:00:05",
+        }
+        res = mgr.refresh_options_quotes(max_workers=1, max_rps=100.0)
+        self.assertEqual(res["buffered"], 1)
+        self.assertEqual(mgr.latest_market_state["S50Z26C920"]["captured_at_bkk"], "2099-01-01 10:00:05")
+
+    def test_f5_call_with_retry_handles_503_401_and_settrade_error(self):
+        from settrade_v2.errors import SettradeError
+
+        mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
+        mgr.handle_auth_failure = MagicMock()
+
+        calls = {"n": 0}
+        def flaky():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("HTTP 503 Service Unavailable")
+            if calls["n"] == 2:
+                raise RuntimeError("401 Unauthorized")
+            return {"ok": True}
+
+        with patch("collector.pytime.sleep"):
+            out = mgr.call_with_retry(flaky, max_attempts=3)
+        self.assertEqual(out, {"ok": True})
+        mgr.handle_auth_failure.assert_called_once()
+
+        # SettradeError must never be retried
+        err_fn = MagicMock(side_effect=SettradeError("404", "not found", 404))
+        with self.assertRaises(SettradeError):
+            mgr.call_with_retry(err_fn, max_attempts=3)
+        self.assertEqual(err_fn.call_count, 1)
+
+    def test_f5_collect_and_save_snapshot_spot_fallback_and_partial_chain_failure(self):
+        import collector
+
+        md = MagicMock()
+        # SET50 quote returns empty {} -> must fall back to candlestick
+        md.get_quote_symbol.side_effect = lambda sym: {} if sym == "SET50" else TimeoutError("Settrade hang")
+        md.get_candlestick.return_value = {"close": [925.5], "volume": [1000.0], "value": [2000.0]}
+
+        now_bkk = BANGKOK_TZ.localize(datetime(2026, 11, 20, 10, 0, 0))
+        with patch("collector.record_intraday_tick_error") as mock_err:
+            with self.assertRaises(RuntimeError):
+                collector.collect_and_save_snapshot(
+                    market_data=md,
+                    turso_pipeline_url="https://db/v2/pipeline",
+                    turso_token="tok",
+                    workers=4,
+                    max_rps=1000.0,
+                    timestamp_bkk_str="2026-11-20 10:00:00",
+                    now_bkk=now_bkk,
+                    front_opt_series="Z26",
+                    next_opt_series="H27",
+                    futures_candidates=["Z26"],
+                )
+        md.get_candlestick.assert_called_once()
+        mock_err.assert_called_once()
+        self.assertEqual(mock_err.call_args[0][5], "OPTION_CHAIN_PARTIAL_ERROR")
+
+    def test_f8_f9_nan_inf_crossed_and_mid_price_guards(self):
+        import collector
+
+        self.assertIsNone(collector.safe_float("nan"))
+        self.assertIsNone(collector.safe_float("inf"))
+        self.assertIsNone(collector.safe_float("-inf"))
+        self.assertEqual(collector.safe_float("920.5"), 920.5)
+
+        # Crossed bid > ask cleared to None, missing volume preserved as None
+        fields = collector.extract_derivatives_data({"bid": 930.0, "ask": 920.0, "last": 925.0})
+        self.assertIsNone(fields["bid"])
+        self.assertIsNone(fields["ask"])
+        self.assertIsNone(fields["volume"])
+
+        # Identical NaN/inf ticks must dedup in on_bid_offer
+        mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
+        with patch("collector.datetime") as mock_dt:
+            mock_dt.now.return_value = BANGKOK_TZ.localize(datetime(2026, 11, 20, 10, 15, 0))
+            mock_dt.strftime = datetime.strftime
+            tick = {
+                "is_success": True,
+                "data": {"symbol": "S50Z26", "bid_price1": "inf", "bid_volume1": "nan", "last": 920.0},
+            }
+            mgr.on_bid_offer(tick)
+            mgr.on_bid_offer(tick)
+        self.assertEqual(mgr.cdc_stats["changed"], 1)
+        self.assertEqual(mgr.cdc_stats["deduped"], 1)
+
+        # query_turso_intraday_stats must NOT compute mid-price from bid=0.0
+        def _ok(cols, rows):
+            return {
+                "type": "ok",
+                "response": {
+                    "result": {
+                        "cols": [{"name": c} for c in cols],
+                        "rows": [[{"type": "null"} if v is None else {"type": "text" if isinstance(v, str) else "float", "value": str(v)} for v in r] for r in rows],
+                    }
+                },
+            }
+
+        fut_cols = ["symbol", "last", "bid", "ask", "volume", "open_interest", "captured_at_bkk"]
+        fake_res = [
+            _ok(["spot_count", "min_ts", "max_ts"], [[1, "2026-11-20 09:45:00", "2026-11-20 09:45:00"]]),
+            _ok(["last", "volume", "value", "captured_at_bkk"], [[920.0, 10.0, 20.0, "2026-11-20 09:45:00"]]),
+            _ok(["fut_count"], [[1]]),
+            _ok(fut_cols, []),
+            _ok(["opt_count"], [[0]]),
+            _ok(["morning_bars", "min_morning", "max_morning"], [[1, "2026-11-20 09:45:00", "2026-11-20 09:45:00"]]),
+            _ok(["afternoon_bars", "min_afternoon", "max_afternoon"], [[0, None, None]]),
+            _ok(["page_count"], [[10]]),
+            _ok(["page_size"], [[4096]]),
+            _ok(["err_count"], [[0]]),
+            _ok(["open_interest"], []),
+            _ok(fut_cols, [["S50Z26", None, 0.0, 920.0, 0.0, 100.0, "2026-11-20 09:45:00"]]),
+        ]
+        with patch("collector.query_turso_pipeline", return_value=fake_res):
+            stats = collector.query_turso_intraday_stats("https://db/v2/pipeline", "tok", "2026-11-20")
+        self.assertIsNone(stats["fut_last"])
+
+    def test_f13_afternoon_holiday_exit_and_force_session_ws_ticks(self):
+        import collector
+
+        # Afternoon closure at 13:55 when only morning 12:29 candle exists -> exit 3
+        now_pm = BANGKOK_TZ.localize(datetime(2026, 11, 20, 13, 55, 0))
+        am_candle_ts = int(BANGKOK_TZ.localize(datetime(2026, 11, 20, 12, 29, 0)).timestamp())
+        md = MagicMock()
+        md.get_candlestick.return_value = {"time": [am_candle_ts], "close": [920.0]}
+        with self.assertRaises(SystemExit) as cm:
+            collector.check_holiday_early_exit(md, "Z26", now_pm)
+        self.assertEqual(cm.exception.code, 3)
+
+        # force_session=True allows on_bid_offer outside market hours
+        mgr = SettradeClientManager("app_id", "secret", "broker", "code", False)
+        mgr.force_session = True
+        with patch("collector.datetime") as mock_dt:
+            mock_dt.now.return_value = BANGKOK_TZ.localize(datetime(2026, 11, 20, 20, 0, 0))
+            mock_dt.strftime = datetime.strftime
+            mgr.on_bid_offer({"is_success": True, "data": {"symbol": "S50Z26", "last": 920.0}})
+        self.assertEqual(len(mgr.coalesced_buffer), 1)
 
 
 if __name__ == "__main__":
