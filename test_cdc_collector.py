@@ -2342,6 +2342,234 @@ class TestQuotaOptimizationFixes(unittest.TestCase):
             self.assertEqual((f_c2, o_c2), (1, 2))
             self.assertEqual(mgr.last_depth_flush_at["S50Z26"], now_epoch)
 
+    def test_autoincrement_removal_upgrade_and_id_range_estimate_fresh_and_legacy(self):
+        import sqlite3
+        import collector
+
+        # Capture the exact SQL used by query_turso_intraday_stats for fut_count and opt_count
+        with patch("collector.query_turso_pipeline", return_value=[]) as mock_q:
+            collector.query_turso_intraday_stats("https://db.turso.io/v2/pipeline", "tok", "2026-11-20")
+        stmts = [r["stmt"] for r in mock_q.call_args[0][2] if r["type"] == "execute"]
+        fut_sql = stmts[2]["sql"]
+        opt_sql = stmts[4]["sql"]
+        day_args = ("2026-11-20", "2026-11-21", "2026-11-20", "2026-11-21")
+
+        # 1. Fresh tables (no AUTOINCREMENT): monotonic IDs across pruning, exact counts, and non-negative clamp
+        fresh = sqlite3.connect(":memory:")
+        for stmt in collector.DDL_STATEMENTS:
+            fresh.execute(stmt)
+        self.assertEqual(
+            fresh.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'").fetchall(),
+            [],
+        )
+        # Insert previous-day rows, prune them, then insert today's rows
+        fresh.execute("INSERT INTO futures_snapshots (captured_at_bkk, symbol, last) VALUES ('2026-08-01 10:00:00', 'S50Z26', 900.0)")
+        fresh.execute("INSERT INTO futures_snapshots (captured_at_bkk, symbol, last) VALUES ('2026-11-19 16:00:00', 'S50Z26', 910.0)")
+        fresh.execute("DELETE FROM futures_snapshots WHERE captured_at_bkk < '2026-08-22 00:00:00'")
+        for ts, px in [("2026-11-20 09:45:00", 920.0), ("2026-11-20 09:46:00", 921.0), ("2026-11-20 09:47:00", 922.0)]:
+            fresh.execute("INSERT INTO futures_snapshots (captured_at_bkk, symbol, last) VALUES (?, 'S50Z26', ?)", (ts, px))
+        self.assertEqual(fresh.execute(fut_sql, day_args).fetchone()[0], 3)
+
+        # Out-of-order earlier timestamp backfill on the same day must never yield <= 0
+        fresh.execute("INSERT INTO options_snapshots (captured_at_bkk, symbol, series, strike, option_type, last) VALUES ('2026-11-20 10:05:00', 'S50Z26C920', 'Z26', 920.0, 'C', 10.0)")
+        fresh.execute("INSERT INTO options_snapshots (captured_at_bkk, symbol, series, strike, option_type, last) VALUES ('2026-11-20 10:00:00', 'S50Z26C920', 'Z26', 920.0, 'C', 9.5)")
+        self.assertGreaterEqual(fresh.execute(opt_sql, day_args).fetchone()[0], 1)
+
+        # 2. Legacy Turso tables (still have AUTOINCREMENT): CREATE TABLE IF NOT EXISTS upgrades cleanly
+        legacy = sqlite3.connect(":memory:")
+        legacy.execute(
+            "CREATE TABLE futures_snapshots ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, captured_at_bkk TEXT NOT NULL, symbol TEXT NOT NULL, "
+            "bid REAL, ask REAL, bid_vol REAL, ask_vol REAL, last REAL, volume REAL, open_interest REAL, "
+            "UNIQUE(symbol, captured_at_bkk))"
+        )
+        legacy.execute("INSERT INTO futures_snapshots (captured_at_bkk, symbol, last) VALUES ('2026-11-19 16:00:00', 'S50Z26', 915.0)")
+        # Apply current DDL_STATEMENTS (without AUTOINCREMENT) on top of legacy table
+        for stmt in collector.DDL_STATEMENTS:
+            legacy.execute(stmt)
+        # sqlite_sequence remains intact and subsequent inserts continue monotonic IDs
+        seq_row = legacy.execute("SELECT seq FROM sqlite_sequence WHERE name='futures_snapshots'").fetchone()
+        self.assertEqual(seq_row[0], 1)
+        legacy.execute("INSERT INTO futures_snapshots (captured_at_bkk, symbol, last) VALUES ('2026-11-20 09:45:00', 'S50Z26', 920.0)")
+        legacy.execute("INSERT INTO futures_snapshots (captured_at_bkk, symbol, last) VALUES ('2026-11-20 09:46:00', 'S50Z26', 921.0)")
+        ids = [r[0] for r in legacy.execute("SELECT id FROM futures_snapshots ORDER BY id ASC").fetchall()]
+        self.assertEqual(ids, [1, 2, 3])
+        self.assertEqual(legacy.execute(fut_sql, day_args).fetchone()[0], 2)
+
+    def test_ensure_unique_snapshot_indexes_reports_rows_affected_drops_creates_and_skips(self):
+        import collector
+
+        def _ok(cols, rows, affected=None):
+            res_obj = {
+                "cols": [{"name": c} for c in cols],
+                "rows": [
+                    [{"type": "integer" if isinstance(v, int) else "text", "value": str(v)} for v in r]
+                    for r in rows
+                ],
+            }
+            if affected is not None:
+                res_obj["affected_row_count"] = affected
+            return {"type": "ok", "response": {"result": res_obj}}
+
+        url = "https://db-report.turso.io/v2/pipeline"
+        collector._ensured_unique_urls.discard(url)
+        collector._ensured_unique_skip_counts.pop(url, None)
+        collector._ensured_ddl_urls.add(url)
+        try:
+            idx_list_res = [
+                # spot: already unique + redundant non-unique legacy index
+                _ok(["seq", "name", "unique", "origin", "partial"], [
+                    [0, "sqlite_autoindex_spot_snapshots_1", 1, "u", 0],
+                    [1, "idx_spot_snapshots_sym_captured", 0, "c", 0],
+                ]),
+                # futures: missing unique index entirely -> needs dedup + create
+                _ok(["seq", "name", "unique", "origin", "partial"], []),
+                # options: already unique + redundant uidx
+                _ok(["seq", "name", "unique", "origin", "partial"], [
+                    [0, "sqlite_autoindex_options_snapshots_1", 1, "u", 0],
+                    [1, "uidx_options_snapshots_sym_captured", 1, "c", 0],
+                ]),
+            ]
+            idx_info_res = [
+                _ok(["seqno", "cid", "name"], [[0, 2, "symbol"], [1, 1, "captured_at_bkk"]])
+                for _ in range(3)
+            ]
+            # execute_pipeline calls: 1 drop batch, 2 dedup chunks (5000 + 123), 1 create unique index
+            exec_side_effects = [
+                [_ok([], [], affected=0), _ok([], [], affected=0)],
+                [_ok([], [], affected=5000)],
+                [_ok([], [], affected=123)],
+                [_ok([], [], affected=0)],
+            ]
+            with patch("collector.query_turso_pipeline", side_effect=[idx_list_res, idx_info_res]) as mock_q, \
+                 patch("collector.execute_pipeline", side_effect=exec_side_effects) as mock_ep, \
+                 self.assertLogs(collector.logger, level="INFO") as logs:
+                rep1 = collector.ensure_unique_snapshot_indexes(url, "tok")
+                # Repeated runs in-process should hit cache and increment skip count without DB calls
+                rep2 = collector.ensure_unique_snapshot_indexes(url, "tok")
+                rep3 = collector.ensure_unique_snapshot_indexes(url, "tok")
+
+            self.assertEqual(mock_q.call_count, 2)
+            self.assertEqual(mock_ep.call_count, 4)
+
+            self.assertFalse(rep1["skipped_cached"])
+            self.assertEqual(rep1["rows_affected"], 5123)
+            self.assertEqual(rep1["rows_affected_by_table"], {"futures_snapshots": 5123})
+            self.assertEqual(
+                rep1["indexes_dropped"],
+                ["idx_spot_snapshots_sym_captured", "uidx_options_snapshots_sym_captured"],
+            )
+            self.assertEqual(rep1["indexes_created"], ["uidx_futures_snapshots_sym_captured"])
+            self.assertEqual(rep1["tables_skipped"], ["spot_snapshots", "options_snapshots"])
+            self.assertEqual(rep1["idempotent_skip_count"], 2)
+            self.assertEqual(rep1["chunks_executed"], 2)
+            self.assertFalse(rep1["budget_exhausted"])
+            self.assertEqual(rep1["tables_deferred"], [])
+
+            self.assertTrue(rep2["skipped_cached"])
+            self.assertEqual(rep2["idempotent_skip_count"], 3)
+            self.assertEqual(rep2["cached_skip_runs"], 1)
+            self.assertEqual(rep2["rows_affected"], 0)
+            self.assertEqual(rep3["cached_skip_runs"], 2)
+
+            joined_logs = "\n".join(logs.output)
+            self.assertIn("rows_affected=5123", joined_logs)
+            self.assertIn("idx_spot_snapshots_sym_captured", joined_logs)
+            self.assertIn("uidx_futures_snapshots_sym_captured", joined_logs)
+            self.assertIn("idempotent_skips=2", joined_logs)
+            self.assertIn("cached_skip_runs=1", joined_logs)
+            self.assertIn("cached_skip_runs=2", joined_logs)
+        finally:
+            collector._ensured_unique_urls.discard(url)
+            collector._ensured_unique_skip_counts.pop(url, None)
+            collector._ensured_ddl_urls.discard(url)
+
+    def test_ensure_unique_snapshot_indexes_chunk_and_time_budget_defers_idempotently(self):
+        import collector
+
+        def _ok(cols, rows, affected=None):
+            res_obj = {
+                "cols": [{"name": c} for c in cols],
+                "rows": [
+                    [{"type": "integer" if isinstance(v, int) else "text", "value": str(v)} for v in r]
+                    for r in rows
+                ],
+            }
+            if affected is not None:
+                res_obj["affected_row_count"] = affected
+            return {"type": "ok", "response": {"result": res_obj}}
+
+        url = "https://db-budget.turso.io/v2/pipeline"
+        collector._ensured_unique_urls.discard(url)
+        collector._ensured_unique_skip_counts.pop(url, None)
+        collector._ensured_ddl_urls.add(url)
+        try:
+            # spot & options already unique; only futures_snapshots is missing uniqueness
+            idx_list_res = [
+                _ok(["seq", "name", "unique", "origin", "partial"], [[0, "sqlite_autoindex_spot_snapshots_1", 1, "u", 0]]),
+                _ok(["seq", "name", "unique", "origin", "partial"], []),
+                _ok(["seq", "name", "unique", "origin", "partial"], [[0, "sqlite_autoindex_options_snapshots_1", 1, "u", 0]]),
+            ]
+            idx_info_res = [
+                _ok(["seqno", "cid", "name"], [[0, 2, "symbol"], [1, 1, "captured_at_bkk"]])
+                for _ in range(2)
+            ]
+
+            # 1. Chunk cap hit (2 chunks * 100 rows = 200) -> defers CREATE UNIQUE INDEX and does NOT cache URL
+            with patch("collector.query_turso_pipeline", side_effect=[idx_list_res, idx_info_res]), \
+                 patch("collector.execute_pipeline", side_effect=[
+                     [_ok([], [], affected=100)],
+                     [_ok([], [], affected=100)],
+                 ]) as mock_ep1, \
+                 self.assertLogs(collector.logger, level="WARNING") as warn_logs:
+                rep1 = collector.ensure_unique_snapshot_indexes(
+                    url, "tok", chunk_size=100, max_chunks_per_table=2, max_seconds=60.0
+                )
+
+            self.assertEqual(mock_ep1.call_count, 2)
+            self.assertEqual(rep1["rows_affected"], 200)
+            self.assertEqual(rep1["chunks_executed"], 2)
+            self.assertTrue(rep1["budget_exhausted"])
+            self.assertEqual(rep1["tables_deferred"], ["futures_snapshots"])
+            self.assertEqual(rep1["indexes_created"], [])
+            self.assertNotIn(url, collector._ensured_unique_urls)
+            self.assertTrue(any("deferring CREATE UNIQUE INDEX" in m for m in warn_logs.output))
+
+            # 2. Wall-clock time cap hit after 1st chunk -> stops early, defers CREATE UNIQUE INDEX
+            with patch("collector.query_turso_pipeline", side_effect=[idx_list_res, idx_info_res]), \
+                 patch("collector.pytime.monotonic", side_effect=[100.0, 100.5, 115.0]), \
+                 patch("collector.execute_pipeline", side_effect=[[_ok([], [], affected=100)]]) as mock_ep2:
+                rep2 = collector.ensure_unique_snapshot_indexes(
+                    url, "tok", chunk_size=100, max_chunks_per_table=5, max_seconds=10.0
+                )
+
+            self.assertEqual(mock_ep2.call_count, 1)
+            self.assertEqual(rep2["rows_affected"], 100)
+            self.assertTrue(rep2["budget_exhausted"])
+            self.assertEqual(rep2["tables_deferred"], ["futures_snapshots"])
+            self.assertNotIn(url, collector._ensured_unique_urls)
+
+            # 3. Final idempotent resume: 40 rows deleted (< 100) -> creates unique index and caches URL
+            with patch("collector.query_turso_pipeline", side_effect=[idx_list_res, idx_info_res]), \
+                 patch("collector.execute_pipeline", side_effect=[
+                     [_ok([], [], affected=40)],
+                     [_ok([], [], affected=0)],
+                 ]) as mock_ep3:
+                rep3 = collector.ensure_unique_snapshot_indexes(
+                    url, "tok", chunk_size=100, max_chunks_per_table=5, max_seconds=60.0
+                )
+
+            self.assertEqual(mock_ep3.call_count, 2)
+            self.assertEqual(rep3["rows_affected"], 40)
+            self.assertFalse(rep3["budget_exhausted"])
+            self.assertEqual(rep3["tables_deferred"], [])
+            self.assertEqual(rep3["indexes_created"], ["uidx_futures_snapshots_sym_captured"])
+            self.assertIn(url, collector._ensured_unique_urls)
+        finally:
+            collector._ensured_unique_urls.discard(url)
+            collector._ensured_unique_skip_counts.pop(url, None)
+            collector._ensured_ddl_urls.discard(url)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -456,9 +456,13 @@ def ensure_ddl_statements(pipeline_url: str, auth_token: str) -> None:
 
 
 _ensured_unique_urls: Set[str] = set()
+_ensured_unique_skip_counts: Dict[str, int] = {}
 _ensured_unique_lock = threading.Lock()
 
 SNAPSHOT_TABLES: Tuple[str, ...] = ("spot_snapshots", "futures_snapshots", "options_snapshots")
+UNIQUE_INDEX_DEDUP_CHUNK_SIZE: int = 5000
+UNIQUE_INDEX_DEDUP_MAX_CHUNKS_PER_TABLE: int = 20
+UNIQUE_INDEX_DEDUP_MAX_SECONDS: float = 45.0
 
 
 def _affected_row_count(result_item: Dict[str, Any]) -> int:
@@ -474,17 +478,59 @@ def _affected_row_count(result_item: Dict[str, Any]) -> int:
     return 0
 
 
-def ensure_unique_snapshot_indexes(pipeline_url: str, auth_token: str) -> None:
+def ensure_unique_snapshot_indexes(
+    pipeline_url: str,
+    auth_token: str,
+    *,
+    chunk_size: int = UNIQUE_INDEX_DEDUP_CHUNK_SIZE,
+    max_chunks_per_table: int = UNIQUE_INDEX_DEDUP_MAX_CHUNKS_PER_TABLE,
+    max_seconds: Optional[float] = UNIQUE_INDEX_DEDUP_MAX_SECONDS,
+) -> Dict[str, Any]:
     """
     Verifies a unique index on (symbol, captured_at_bkk) exists for each snapshot
     table (including inline sqlite_autoindex_*), drops redundant legacy
     idx_*_sym_captured / duplicate uidx_*_sym_captured indexes, and for legacy
-    tables missing uniqueness runs chunked LIMIT 5000 deduplication followed by
+    tables missing uniqueness runs bounded chunked deduplication followed by
     per-table index creation.
+
+    If a table hits max_chunks_per_table or max_seconds before deduplication
+    converges (deleted == chunk_size), CREATE UNIQUE INDEX is deferred for that
+    table and pipeline_url is not cached as complete so the next run resumes
+    idempotently without stalling startup.
     """
+    safe_chunk_size = max(1, int(chunk_size))
+    safe_max_chunks = max(1, int(max_chunks_per_table))
+    safe_max_seconds = None if max_seconds is None else max(0.0, float(max_seconds))
+
+    report: Dict[str, Any] = {
+        "skipped_cached": False,
+        "cached_skip_runs": 0,
+        "rows_affected": 0,
+        "rows_affected_by_table": {},
+        "indexes_dropped": [],
+        "indexes_created": [],
+        "tables_skipped": [],
+        "tables_deferred": [],
+        "idempotent_skip_count": 0,
+        "chunks_executed": 0,
+        "budget_exhausted": False,
+    }
+
     with _ensured_unique_lock:
         if pipeline_url in _ensured_unique_urls:
-            return
+            skip_runs = _ensured_unique_skip_counts.get(pipeline_url, 0) + 1
+            _ensured_unique_skip_counts[pipeline_url] = skip_runs
+            report["skipped_cached"] = True
+            report["cached_skip_runs"] = skip_runs
+            report["tables_skipped"] = list(SNAPSHOT_TABLES)
+            report["idempotent_skip_count"] = len(SNAPSHOT_TABLES)
+            logger.info(
+                f"[SCHEMA] ensure_unique_snapshot_indexes skipped (cached): "
+                f"rows_affected=0, dropped=0, created=0, "
+                f"idempotent_skips={report['idempotent_skip_count']}, cached_skip_runs={skip_runs}"
+            )
+            return report
+
         ensure_ddl_statements(pipeline_url, auth_token)
 
         list_reqs = [
@@ -521,13 +567,16 @@ def ensure_unique_snapshot_indexes(pipeline_url: str, auth_token: str) -> None:
                     unique_cols_map[(tbl, idx_name)] = [str(r.get("name") or "") for r in info_rows]
 
         drop_stmts: List[str] = []
+        dropped_names: List[str] = []
         missing_tables: List[str] = []
+        skipped_tables: List[str] = []
 
         for tbl in SNAPSHOT_TABLES:
             all_names = {str(r.get("name") or "") for r in table_indexes.get(tbl, [])}
             legacy_non_unique = f"idx_{tbl}_sym_captured"
             if legacy_non_unique in all_names:
                 drop_stmts.append(f"DROP INDEX IF EXISTS {legacy_non_unique};")
+                dropped_names.append(legacy_non_unique)
 
             matching_unique = [
                 idx_name
@@ -546,26 +595,40 @@ def ensure_unique_snapshot_indexes(pipeline_url: str, auth_token: str) -> None:
             if not matching_unique:
                 missing_tables.append(tbl)
             else:
+                skipped_tables.append(tbl)
                 legacy_uidx = f"uidx_{tbl}_sym_captured"
                 has_other_unique = any(name != legacy_uidx for name in matching_unique)
                 if legacy_uidx in all_names and has_other_unique:
                     drop_stmts.append(f"DROP INDEX IF EXISTS {legacy_uidx};")
+                    dropped_names.append(legacy_uidx)
+
+        report["tables_skipped"] = skipped_tables
+        report["idempotent_skip_count"] = len(skipped_tables)
 
         if drop_stmts:
             drop_reqs = [{"type": "execute", "stmt": {"sql": sql}} for sql in drop_stmts]
             drop_reqs.append({"type": "close"})
             execute_pipeline(pipeline_url, auth_token, requests_list=drop_reqs, timeout=60, retry_on_read_timeout=False)
-            logger.info(f"[SCHEMA] Dropped redundant snapshot indexes: {drop_stmts}")
+            report["indexes_dropped"] = list(dropped_names)
+            logger.info(f"[SCHEMA] Dropped {len(dropped_names)} redundant snapshot index(es): {dropped_names}")
 
+        started_at = pytime.monotonic()
         for tbl in missing_tables:
             dedup_sql = (
                 f"DELETE FROM {tbl} WHERE id IN ("
                 f"SELECT a.id FROM {tbl} a WHERE EXISTS ("
                 f"SELECT 1 FROM {tbl} b WHERE b.symbol = a.symbol "
                 f"AND b.captured_at_bkk = a.captured_at_bkk AND b.id > a.id"
-                f") LIMIT 5000);"
+                f") LIMIT {safe_chunk_size});"
             )
-            for _ in range(500):
+            tbl_deleted = 0
+            tbl_chunks = 0
+            tbl_complete = False
+
+            for _ in range(safe_max_chunks):
+                if safe_max_seconds is not None and (pytime.monotonic() - started_at) >= safe_max_seconds:
+                    report["budget_exhausted"] = True
+                    break
                 res = execute_pipeline(
                     pipeline_url,
                     auth_token,
@@ -574,8 +637,26 @@ def ensure_unique_snapshot_indexes(pipeline_url: str, auth_token: str) -> None:
                     retry_on_read_timeout=False,
                 )
                 deleted = _affected_row_count(res[0]) if res else 0
-                if deleted < 5000:
+                tbl_deleted += deleted
+                tbl_chunks += 1
+                report["chunks_executed"] += 1
+                if deleted < safe_chunk_size:
+                    tbl_complete = True
                     break
+
+            report["rows_affected_by_table"][tbl] = tbl_deleted
+            report["rows_affected"] += tbl_deleted
+
+            if not tbl_complete:
+                report["budget_exhausted"] = True
+                report["tables_deferred"].append(tbl)
+                logger.warning(
+                    f"[SCHEMA] Deduplication budget reached for {tbl} "
+                    f"(rows_affected={tbl_deleted}, chunks={tbl_chunks}, "
+                    f"max_chunks={safe_max_chunks}, max_seconds={safe_max_seconds}); "
+                    f"deferring CREATE UNIQUE INDEX to next run."
+                )
+                continue
 
             uidx_name = f"uidx_{tbl}_sym_captured"
             uidx_sql = f"CREATE UNIQUE INDEX IF NOT EXISTS {uidx_name} ON {tbl}(symbol, captured_at_bkk);"
@@ -586,9 +667,27 @@ def ensure_unique_snapshot_indexes(pipeline_url: str, auth_token: str) -> None:
                 timeout=120,
                 retry_on_read_timeout=False,
             )
-            logger.info(f"[SCHEMA] Deduplicated and created unique index: {uidx_name}")
+            report["indexes_created"].append(uidx_name)
+            logger.info(
+                f"[SCHEMA] Deduplicated {tbl} (rows_affected={tbl_deleted}, chunks={tbl_chunks}) "
+                f"and created unique index: {uidx_name}"
+            )
 
-        _ensured_unique_urls.add(pipeline_url)
+        if not report["tables_deferred"]:
+            _ensured_unique_urls.add(pipeline_url)
+            _ensured_unique_skip_counts[pipeline_url] = 0
+
+        logger.info(
+            f"[SCHEMA] ensure_unique_snapshot_indexes summary: "
+            f"rows_affected={report['rows_affected']}, "
+            f"dropped={len(report['indexes_dropped'])} ({report['indexes_dropped']}), "
+            f"created={len(report['indexes_created'])} ({report['indexes_created']}), "
+            f"idempotent_skips={report['idempotent_skip_count']} ({report['tables_skipped']}), "
+            f"deferred={len(report['tables_deferred'])} ({report['tables_deferred']}), "
+            f"chunks={report['chunks_executed']}, budget_exhausted={report['budget_exhausted']}"
+        )
+        return report
+
 
 
 DEFAULT_RETENTION_DAYS: Dict[str, int] = {
@@ -1103,7 +1202,7 @@ def query_turso_intraday_stats(pipeline_url: str, auth_token: str, trade_date: s
         ("SELECT last, volume, value, captured_at_bkk FROM spot_snapshots "
          "WHERE captured_at_bkk >= ? AND captured_at_bkk < ? ORDER BY captured_at_bkk DESC LIMIT 1;", [day_start, day_end]),
         # 2. futures stats (indexed min/max id range estimate instead of full-day COUNT(*))
-        ("SELECT CASE WHEN min_id IS NULL THEN 0 ELSE (max_id - min_id + 1) END as fut_count "
+        ("SELECT CASE WHEN min_id IS NULL OR max_id IS NULL THEN 0 ELSE MAX(1, max_id - min_id + 1) END as fut_count "
          "FROM ("
          "SELECT "
          "(SELECT id FROM futures_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ? ORDER BY captured_at_bkk ASC, id ASC LIMIT 1) as min_id, "
@@ -1116,7 +1215,7 @@ def query_turso_intraday_stats(pipeline_url: str, auth_token: str, trade_date: s
          "AND last IS NOT NULL AND last > 0 "
          "ORDER BY captured_at_bkk DESC LIMIT 1;", [front_fut_arg, day_start, day_end]),
         # 4. options stats (indexed min/max id range estimate instead of full-day COUNT(*))
-        ("SELECT CASE WHEN min_id IS NULL THEN 0 ELSE (max_id - min_id + 1) END as opt_count "
+        ("SELECT CASE WHEN min_id IS NULL OR max_id IS NULL THEN 0 ELSE MAX(1, max_id - min_id + 1) END as opt_count "
          "FROM ("
          "SELECT "
          "(SELECT id FROM options_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ? ORDER BY captured_at_bkk ASC, id ASC LIMIT 1) as min_id, "
