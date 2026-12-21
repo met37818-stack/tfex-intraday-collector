@@ -2571,6 +2571,135 @@ class TestQuotaOptimizationFixes(unittest.TestCase):
             collector._ensured_ddl_urls.discard(url)
 
 
+class TestSecurityAndAuditHardening(unittest.TestCase):
+    def test_redact_secrets_scrubs_explicit_and_pattern_secrets(self):
+        import collector
+
+        out = collector._redact_secrets(
+            "fail secret=MY_SUPER_SECRET Bearer abc.def.ghi libsql://my-db.turso.io",
+            "MY_SUPER_SECRET",
+        )
+        self.assertNotIn("MY_SUPER_SECRET", out)
+        self.assertNotIn("abc.def.ghi", out)
+        self.assertNotIn("my-db.turso.io", out)
+
+    def test_generate_all_active_strikes_clamps_positive(self):
+        import collector
+
+        strikes = collector.generate_all_active_strikes(100.0)
+        self.assertGreaterEqual(min(strikes), collector.STRIKE_STEP)
+
+    def test_call_with_retry_rebinds_method_after_401_on_last_attempt(self):
+        import collector
+
+        mgr = collector.SettradeClientManager("app_id", "app_secret", "098", "ALGO", False)
+        stale_md = MagicMock()
+        stale_md.get_quote_symbol.__name__ = "get_quote_symbol"
+        stale_md.get_quote_symbol.side_effect = RuntimeError("HTTP 401 unauthorized")
+        fresh_md = MagicMock()
+        fresh_md.get_quote_symbol.return_value = {"last": 905.0}
+        mgr.market_data = stale_md
+
+        def fake_reauth():
+            mgr.market_data = fresh_md
+
+        with patch.object(mgr, "handle_auth_failure", side_effect=fake_reauth) as reauth_mock:
+            res = mgr.call_with_retry(stale_md.get_quote_symbol, "S50Z26", max_attempts=1)
+
+        reauth_mock.assert_called_once()
+        self.assertEqual(res, {"last": 905.0})
+
+    def test_fetch_option_quote_task_resanitizes_crossed_rt_merge(self):
+        import collector
+
+        mgr = collector.SettradeClientManager("id", "sec", "098", "ALGO", False)
+        mgr.market_data = MagicMock()
+        mgr.market_data.get_quote_symbol.return_value = {"bid": 10.0, "ask": 12.0, "last": 11.0}
+        with patch.object(mgr, "get_bid_offer", return_value=(15.0, None)):
+            row = collector.fetch_option_quote_task(
+                mgr.market_data, "S50Z26C900", "Z26", 900.0, "C", "2026-12-18 10:00:00", settrade_mgr=mgr
+            )
+        self.assertIsNotNone(row)
+        self.assertIsNone(row["bid"])
+        self.assertIsNone(row["ask"])
+
+    def test_check_holiday_early_exit_returns_false_on_spot_transient_error(self):
+        import collector
+        from datetime import timezone
+
+        md = MagicMock()
+        old_ts = int(datetime(2026, 12, 17, 16, 55, tzinfo=timezone.utc).timestamp())
+        md.get_candlestick.side_effect = [{"time": [old_ts]}, RuntimeError("HTTP 503")]
+        now_bkk = collector.BANGKOK_TZ.localize(datetime(2026, 12, 18, 9, 55))
+        self.assertFalse(collector.check_holiday_early_exit(md, "Z26", now_bkk))
+
+    def test_ensure_unique_snapshot_indexes_keeps_legacy_index_when_deferred_and_escapes_quote(self):
+        import collector
+
+        def _ok(cols, rows, affected=None):
+            res = {"cols": [{"name": c} for c in cols], "rows": []}
+            if affected is not None:
+                res["affected_row_count"] = affected
+            for r in rows:
+                res["rows"].append([
+                    {"type": "null"} if v is None else
+                    {"type": "integer", "value": str(v)} if isinstance(v, int) else
+                    {"type": "text", "value": str(v)}
+                    for v in r
+                ])
+            return {"type": "ok", "response": {"result": res}}
+
+        url = "https://deferred-legacy-test.turso.io/v2/pipeline"
+        collector._ensured_unique_urls.discard(url)
+        collector._ensured_unique_skip_counts.pop(url, None)
+        collector._ensured_ddl_urls.add(url)
+        try:
+            idx_list = [
+                _ok(["seq", "name", "unique", "origin", "partial"], [
+                    [0, 'weird"idx', 1, "u", 0],
+                ]),
+                _ok(["seq", "name", "unique", "origin", "partial"], [
+                    [0, "idx_futures_snapshots_sym_captured", 0, "c", 0],
+                ]),
+                _ok(["seq", "name", "unique", "origin", "partial"], [
+                    [0, "sqlite_autoindex_options_snapshots_1", 1, "u", 0],
+                ]),
+            ]
+            idx_info = [
+                _ok(["seqno", "cid", "name"], [[0, 2, "symbol"], [1, 1, "captured_at_bkk"]]),
+                _ok(["seqno", "cid", "name"], [[0, 2, "symbol"], [1, 1, "captured_at_bkk"]]),
+            ]
+            with patch("collector.query_turso_pipeline", side_effect=[idx_list, idx_info]) as mock_q, \
+                    patch("collector.execute_pipeline", return_value=[_ok([], [], affected=10)]) as mock_ep:
+                rep = collector.ensure_unique_snapshot_indexes(
+                    url, "tok", chunk_size=10, max_chunks_per_table=1, max_seconds=60.0
+                )
+            info_sql = mock_q.call_args_list[1].args[2][0]["stmt"]["sql"]
+            self.assertIn('PRAGMA index_info("weird""idx");', info_sql)
+            self.assertEqual(rep["tables_deferred"], ["futures_snapshots"])
+            self.assertEqual(rep["indexes_dropped"], [])
+            # Only dedup call ran; legacy index was NOT dropped
+            self.assertEqual(mock_ep.call_count, 1)
+        finally:
+            collector._ensured_unique_urls.discard(url)
+            collector._ensured_unique_skip_counts.pop(url, None)
+            collector._ensured_ddl_urls.discard(url)
+
+    def test_main_rejects_invalid_workers_and_max_rps(self):
+        import sys
+        import collector
+
+        for argv in (
+            ["collector.py", "--once", "--workers", "0"],
+            ["collector.py", "--once", "--max-rps", "-1"],
+            ["collector.py", "--once", "--max-rps", "nan"],
+        ):
+            with patch.object(sys, "argv", argv):
+                with self.assertRaises(SystemExit) as ctx:
+                    collector.main()
+                self.assertEqual(ctx.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
 
