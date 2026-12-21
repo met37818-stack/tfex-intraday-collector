@@ -5,4 +5,4 @@ settrade_v2==2.2.1
 paho-mqtt==1.6.1
 # Shared calendar / Telegram helpers (extracted 2026-11). Pinned to a tag so a
 # shared fix cannot reach production without review.
-tfex-common @ git+https://github.com/met37818-stack/tfex-common.git@92b749f2b0546d8b9f93fba344364ca8eb37e32e
+tfex-common @ git+https://github.com/met37818-stack/tfex-common.git@281d4253e718325d55f560632c3380c39f502446
