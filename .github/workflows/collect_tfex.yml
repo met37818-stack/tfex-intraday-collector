@@ -47,6 +47,20 @@ jobs:
         run: |
           pip install -r requirements.txt
 
+      - name: Determine session part and archive date (Asia/Bangkok)
+        run: |
+          BKK_DATE="$(TZ=Asia/Bangkok date +%Y-%m-%d)"
+          BKK_HOUR="$(TZ=Asia/Bangkok date +%-H)"
+          if [ "$BKK_HOUR" -lt 13 ]; then
+            PART="AM"
+          else
+            PART="PM"
+          fi
+          echo "ARCHIVE_TRADE_DATE=${BKK_DATE}" >> "$GITHUB_ENV"
+          echo "OPTIONS_ARCHIVE_DIR=${RUNNER_TEMP}/options_archive_spool" >> "$GITHUB_ENV"
+          echo "OPTIONS_ARCHIVE_SESSION_PART=${PART}" >> "$GITHUB_ENV"
+          echo "[ARCHIVE] trade_date=${BKK_DATE} session_part=${PART} spool_dir=${RUNNER_TEMP}/options_archive_spool"
+
       - name: Execute TFEX Data Collector
         env:
           SETTRADE_APP_ID: ${{ secrets.SETTRADE_APP_ID }}
@@ -58,6 +72,8 @@ jobs:
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          OPTIONS_ARCHIVE_DIR: ${{ env.OPTIONS_ARCHIVE_DIR }}
+          OPTIONS_ARCHIVE_SESSION_PART: ${{ env.OPTIONS_ARCHIVE_SESSION_PART }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_FORCE: ${{ inputs.force }}
@@ -81,6 +97,30 @@ jobs:
             echo "[RUNNER] Scheduled trigger: Starting persistent session worker..."
             python collector.py --session
           fi
+
+      - name: Flush & Upload Options Archive (AM/PM, Zero Turso Reads)
+        if: success() && inputs.mode != 'notify'
+        env:
+          OPTIONS_ARCHIVE_DIR: ${{ env.OPTIONS_ARCHIVE_DIR }}
+          OPTIONS_ARCHIVE_SESSION_PART: ${{ env.OPTIONS_ARCHIVE_SESSION_PART }}
+          ARCHIVE_TRADE_DATE: ${{ env.ARCHIVE_TRADE_DATE }}
+          OPTIONS_ARCHIVE_DRIVE_FOLDER_ID: ${{ secrets.OPTIONS_ARCHIVE_DRIVE_FOLDER_ID }}
+          DRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.DRIVE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -z "$OPTIONS_ARCHIVE_DRIVE_FOLDER_ID" ] || [ -z "$DRIVE_SERVICE_ACCOUNT_JSON" ]; then
+            echo "[ARCHIVE] Drive secrets unset; running safe --dry-run check (turso_rows_read=0) and skipping upload."
+            python collector.py --archive-only --dry-run \
+              --session-part "$OPTIONS_ARCHIVE_SESSION_PART" \
+              --archive-date "$ARCHIVE_TRADE_DATE" \
+              --spool-dir "$OPTIONS_ARCHIVE_DIR"
+            exit 0
+          fi
+          echo "[ARCHIVE] Installing optional archive dependencies (pyarrow, google-auth)..."
+          pip install -r requirements-archive.txt
+          python collector.py --archive-only --upload \
+            --session-part "$OPTIONS_ARCHIVE_SESSION_PART" \
+            --archive-date "$ARCHIVE_TRADE_DATE" \
+            --spool-dir "$OPTIONS_ARCHIVE_DIR"
 
       - name: Report runner failure to Telegram
         # The application sends its own 🚨 when an exception passes through its entry

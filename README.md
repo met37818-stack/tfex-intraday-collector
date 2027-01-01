@@ -217,3 +217,15 @@
   - เลือกโหมด `mode`: `session`, `once`, `notify`
   - ติ๊ก `force`: ข้ามด่านตรวจเวลาและวันหยุดเพื่อทดสอบทันทีได้ตามต้องการ
   - ⚠️ `--clean` ถูกถอดออกจาก GitHub Actions workflow แล้วเพื่อป้องกันการลบข้อมูลพลาด; หากต้องการล้างข้อมูลต้องรันผ่าน CLI พร้อม `--confirm-clean` เท่านั้น
+
+### 📦 Daily `options_snapshots` Parquet Archive (Zero Turso `rows_read`)
+
+- Workflow กำหนด `OPTIONS_ARCHIVE_DIR` (local JSONL spool ใน `$RUNNER_TEMP`) และแยก `OPTIONS_ARCHIVE_SESSION_PART` เป็น `AM` (ก่อน 13:00 น. ICT) / `PM` (13:00 น. ICT เป็นต้นไป) อัตโนมัติ โดย **ไม่มีการ `SELECT` จาก Turso** (`turso_rows_read = 0`)
+- Secrets เสริม (ไม่บังคับ — หากไม่ได้ตั้งไว้ workflow จะรัน `--dry-run` แล้วข้ามการอัปโหลดอย่างปลอดภัย):
+  - `OPTIONS_ARCHIVE_DRIVE_FOLDER_ID`: ID โฟลเดอร์ปลายทางบน Google Drive
+  - `DRIVE_SERVICE_ACCOUNT_JSON`: Service Account JSON (ข้อความ JSON เต็มหรือ path ไฟล์) ที่มีสิทธิ์เขียนโฟลเดอร์ปลายทาง
+- ทดสอบ `--dry-run` บนเครื่องก่อนเปิดอัปโหลดจริง (ไม่เขียนไฟล์ ไม่อัปโหลด ไม่ลบข้อมูล):
+  ```bash
+  python collector.py --archive-only --dry-run --session-part AM --archive-date 2027-01-04 --spool-dir ./archive_spool
+  ```
+- Retention gate (`14d` บน `options_snapshots`) เป็น **fail-closed**: จะลบข้อมูลวันนั้นได้เฉพาะเมื่อมี manifest ที่ `verified: true` ครบทั้ง `AM` และ `PM` (หรือไฟล์เต็มวัน) เท่านั้น
