@@ -2116,7 +2116,12 @@ class TestQuotaOptimizationFixes(unittest.TestCase):
         now_bkk = BANGKOK_TZ.localize(datetime(2026, 11, 20, 9, 40, 0))
         ok_res = [{"type": "ok", "response": {"result": {"cols": [], "rows": [], "affected_row_count": 123}}}]
         with patch("collector.execute_pipeline", return_value=ok_res) as mock_ep:
-            deleted = collector.prune_old_intraday_snapshots("https://db.turso.io/v2/pipeline", "tok", now_bkk=now_bkk)
+            deleted = collector.prune_old_intraday_snapshots(
+                "https://db.turso.io/v2/pipeline",
+                "tok",
+                now_bkk=now_bkk,
+                require_verified_manifest=False,
+            )
 
         self.assertEqual(deleted, 369)
         self.assertEqual(mock_ep.call_count, 3)

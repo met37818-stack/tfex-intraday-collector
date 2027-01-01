@@ -31,6 +31,7 @@ import settrade_v2.logger as st_logger
 from settrade_v2 import Investor, config
 from settrade_v2.context import RateLimit
 from settrade_v2.errors import SettradeError
+from options_archive import build_daily_archive, load_verified_dates, spool_options_rows
 
 # ==============================================================================
 # Logging Configuration
@@ -731,18 +732,60 @@ def prune_old_intraday_snapshots(
     batch_size: int = 5000,
     max_batches_per_table: int = 5,
     retention_by_table: Optional[Dict[str, int]] = None,
+    require_verified_manifest: bool = True,
+    manifest_dir: Optional[str] = None,
 ) -> int:
     """
     Chunked rolling retention pruning aligned with tfex-eod-collector:
     14 days for options_snapshots; 90 days for futures_snapshots and spot_snapshots
     (preserving 20-45d lookbacks needed by tfex-quant-analytics).
+
+    Fail-closed gate: when ``require_verified_manifest=True`` (default),
+    ``options_snapshots`` rows are NEVER deleted unless a verified Drive archive
+    manifest exists for that exact ``trade_date`` strictly older than cutoff.
     """
     ref_dt = now_bkk or datetime.now(BANGKOK_TZ)
     policy = retention_by_table or DEFAULT_RETENTION_DAYS
     total_deleted = 0
     for tbl in ("options_snapshots", "futures_snapshots", "spot_snapshots"):
         days = int(retention_days) if retention_days is not None else int(policy.get(tbl, 90))
-        cutoff_str = (ref_dt - timedelta(days=max(1, days))).strftime("%Y-%m-%d 00:00:00")
+        cutoff_dt = ref_dt - timedelta(days=max(1, days))
+        cutoff_date_str = cutoff_dt.strftime("%Y-%m-%d")
+        cutoff_str = f"{cutoff_date_str} 00:00:00"
+
+        if tbl == "options_snapshots" and require_verified_manifest:
+            eff_manifest_dir = manifest_dir if manifest_dir is not None else os.environ.get("OPTIONS_ARCHIVE_DIR")
+            eligible_dates = sorted(d for d in load_verified_dates(eff_manifest_dir) if d < cutoff_date_str)
+            if not eligible_dates:
+                logger.info(
+                    f"[RETENTION] SKIPPED options_snapshots prune: fail-closed "
+                    f"(no verified archive manifest older than {cutoff_date_str})."
+                )
+                continue
+            for v_date in eligible_dates:
+                next_day = (datetime.strptime(v_date, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d 00:00:00")
+                day_start = f"{v_date} 00:00:00"
+                for _ in range(max_batches_per_table):
+                    del_sql = (
+                        "DELETE FROM options_snapshots WHERE id IN ("
+                        "SELECT id FROM options_snapshots WHERE captured_at_bkk >= ? AND captured_at_bkk < ? LIMIT ?);"
+                    )
+                    args = [to_turso_arg(day_start), to_turso_arg(next_day), to_turso_arg(int(batch_size))]
+                    reqs = [
+                        {"type": "execute", "stmt": {"sql": del_sql, "args": args}},
+                        {"type": "close"},
+                    ]
+                    try:
+                        res = execute_pipeline(pipeline_url, auth_token, requests_list=reqs, timeout=20, retry_on_read_timeout=False)
+                        batch_cnt = _affected_row_count(res[0]) if res else 0
+                        total_deleted += batch_cnt
+                        if batch_cnt < batch_size:
+                            break
+                    except Exception as exc:
+                        logger.warning(f"[RETENTION] Chunked prune failed on options_snapshots ({v_date}): {exc}")
+                        break
+            continue
+
         for _ in range(max_batches_per_table):
             del_sql = f"DELETE FROM {tbl} WHERE id IN (SELECT id FROM {tbl} WHERE captured_at_bkk < ? LIMIT ?);"
             args = [to_turso_arg(cutoff_str), to_turso_arg(int(batch_size))]
@@ -2524,6 +2567,11 @@ def collect_and_save_snapshot(
     ensure_unique_snapshot_indexes(turso_pipeline_url, turso_token)
     for payload in chunk_turso_pipeline_payloads(spot_snapshots, futures_snapshots, options_snapshots):
         execute_turso_pipeline(turso_pipeline_url, turso_token, payload)
+    if options_snapshots and os.environ.get("OPTIONS_ARCHIVE_DIR"):
+        try:
+            spool_options_rows(options_snapshots, spool_dir=os.environ.get("OPTIONS_ARCHIVE_DIR"))
+        except Exception as exc:
+            logger.warning(f"[ARCHIVE] Local spool append failed (tick flush): {exc}")
 
     return len(spot_snapshots), len(futures_snapshots), len(options_snapshots)
 
@@ -3435,6 +3483,28 @@ def main() -> None:
         default=45.0,
         help="Maximum requests per second to avoid 429 gateway burst (default: 45.0)."
     )
+    parser.add_argument(
+        "--archive-only",
+        action="store_true",
+        help="Build daily options_snapshots Parquet + manifest strictly from local spool (turso_rows_read=0)."
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --archive-only, report planned output paths, row count, and estimated size without writing/uploading."
+    )
+    parser.add_argument(
+        "--archive-date",
+        type=str,
+        default="",
+        help="Target trade_date (YYYY-MM-DD) for --archive-only (defaults to today in Asia/Bangkok)."
+    )
+    parser.add_argument(
+        "--spool-dir",
+        type=str,
+        default="",
+        help="Local spool directory containing options_snapshots_YYYY-MM-DD.jsonl (defaults to OPTIONS_ARCHIVE_DIR or archive_spool)."
+    )
     args = parser.parse_args()
 
     if args.workers < 1:
@@ -3450,6 +3520,20 @@ def main() -> None:
         sys.exit(2)
 
     load_dotenv_simple(".env")
+
+    # Mode: --archive-only (strict zero Turso rows_read; requires no Turso or Settrade credentials)
+    if args.archive_only:
+        import json as _json
+        target_date = args.archive_date.strip() or datetime.now(BANGKOK_TZ).strftime("%Y-%m-%d")
+        eff_spool = args.spool_dir.strip() or None
+        report = build_daily_archive(
+            target_date,
+            spool_dir=eff_spool,
+            dry_run=args.dry_run,
+            now_bkk=datetime.now(BANGKOK_TZ),
+        )
+        print(_json.dumps(report, indent=2, ensure_ascii=False))
+        sys.exit(0)
 
     # Read environment variables
     app_id = os.environ.get("SETTRADE_APP_ID", "").strip()
