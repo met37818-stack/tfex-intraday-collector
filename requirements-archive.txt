@@ -1,3 +1,4 @@
-# Optional dependency for writing daily options_snapshots Parquet archives.
+# Optional dependencies for writing & uploading daily options_snapshots Parquet archives.
 # Install only in environments that run `python collector.py --archive-only` (non-dry-run).
 pyarrow>=17.0.0
+google-auth>=2.0.0

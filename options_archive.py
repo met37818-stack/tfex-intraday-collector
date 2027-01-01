@@ -60,16 +60,43 @@ def _now_bkk(now: Optional[datetime] = None) -> datetime:
     return datetime.now(BANGKOK_TZ)
 
 
-def spool_path_for_date(spool_dir: str | Path, trade_date: str) -> Path:
-    return Path(spool_dir) / f"options_snapshots_{trade_date}.jsonl"
+def _normalize_session_part(session_part: Optional[str]) -> str:
+    if not session_part:
+        return ""
+    part = str(session_part).strip().upper()
+    if part not in ("AM", "PM"):
+        raise ValueError(f"Invalid session_part={session_part!r}; expected 'AM', 'PM', or empty.")
+    return part
 
 
-def parquet_path_for_date(output_dir: str | Path, trade_date: str) -> Path:
-    return Path(output_dir) / f"options_snapshots_{trade_date}.parquet"
+def _archive_stem(trade_date: str, session_part: Optional[str] = None) -> str:
+    part = _normalize_session_part(session_part)
+    suffix = f"_{part}" if part else ""
+    return f"options_snapshots_{trade_date}{suffix}"
 
 
-def manifest_path_for_date(output_dir: str | Path, trade_date: str) -> Path:
-    return Path(output_dir) / f"options_snapshots_{trade_date}.manifest.json"
+def spool_path_for_date(
+    spool_dir: str | Path,
+    trade_date: str,
+    session_part: Optional[str] = None,
+) -> Path:
+    return Path(spool_dir) / f"{_archive_stem(trade_date, session_part)}.jsonl"
+
+
+def parquet_path_for_date(
+    output_dir: str | Path,
+    trade_date: str,
+    session_part: Optional[str] = None,
+) -> Path:
+    return Path(output_dir) / f"{_archive_stem(trade_date, session_part)}.parquet"
+
+
+def manifest_path_for_date(
+    output_dir: str | Path,
+    trade_date: str,
+    session_part: Optional[str] = None,
+) -> Path:
+    return Path(output_dir) / f"{_archive_stem(trade_date, session_part)}.manifest.json"
 
 
 def _normalize_row(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -84,12 +111,14 @@ def spool_options_rows(
     spool_dir: str | Path | None = None,
     *,
     trade_date: Optional[str] = None,
+    session_part: Optional[str] = None,
 ) -> int:
-    """Append options snapshot rows to per-date local JSONL spool (zero Turso calls)."""
+    """Append options snapshot rows to per-date (optional _AM/_PM) local JSONL spool (zero Turso calls)."""
     if not options_rows:
         return 0
     base_dir = Path(spool_dir or os.environ.get("OPTIONS_ARCHIVE_DIR", DEFAULT_SPOOL_DIR))
     base_dir.mkdir(parents=True, exist_ok=True)
+    part = _normalize_session_part(session_part)
 
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     for row in options_rows:
@@ -99,7 +128,7 @@ def spool_options_rows(
 
     written = 0
     for day, rows in grouped.items():
-        path = spool_path_for_date(base_dir, day)
+        path = spool_path_for_date(base_dir, day, session_part=part)
         with path.open("a", encoding="utf-8") as fh:
             for item in rows:
                 fh.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -191,17 +220,19 @@ def build_daily_archive(
     *,
     spool_dir: str | Path | None = None,
     output_dir: str | Path | None = None,
+    session_part: Optional[str] = None,
     compression: str = DEFAULT_PARQUET_COMPRESSION,
     dry_run: bool = False,
     now_bkk: Optional[datetime] = None,
     parquet_writer: Optional[Callable[[List[Dict[str, Any]], Path, str], str]] = None,
 ) -> Dict[str, Any]:
-    """Build daily Parquet + sidecar manifest strictly from local spool (turso_rows_read == 0)."""
+    """Build daily (or _AM/_PM session-part) Parquet + sidecar manifest strictly from local spool (turso_rows_read == 0)."""
+    part = _normalize_session_part(session_part)
     s_dir = Path(spool_dir or os.environ.get("OPTIONS_ARCHIVE_DIR", DEFAULT_SPOOL_DIR))
     o_dir = Path(output_dir or s_dir)
-    s_file = spool_path_for_date(s_dir, trade_date)
-    p_file = parquet_path_for_date(o_dir, trade_date)
-    m_file = manifest_path_for_date(o_dir, trade_date)
+    s_file = spool_path_for_date(s_dir, trade_date, session_part=part)
+    p_file = parquet_path_for_date(o_dir, trade_date, session_part=part)
+    m_file = manifest_path_for_date(o_dir, trade_date, session_part=part)
 
     rows = load_spooled_rows(s_file)
     created_at = _now_bkk(now_bkk).isoformat()
@@ -211,6 +242,7 @@ def build_daily_archive(
             "status": "dry_run",
             "dry_run": True,
             "trade_date": trade_date,
+            "session_part": part,
             "source_spool_file": str(s_file),
             "spool_exists": s_file.is_file(),
             "planned_parquet_path": str(p_file),
@@ -229,6 +261,7 @@ def build_daily_archive(
             "status": "empty_spool",
             "dry_run": False,
             "trade_date": trade_date,
+            "session_part": part,
             "source_spool_file": str(s_file),
             "row_count": 0,
             "turso_rows_read": 0,
@@ -243,6 +276,7 @@ def build_daily_archive(
 
     manifest: Dict[str, Any] = {
         "trade_date": trade_date,
+        "session_part": part,
         "row_count": len(rows),
         "sha256": digest,
         "size_bytes": size_bytes,
@@ -262,6 +296,7 @@ def build_daily_archive(
         "status": "built",
         "dry_run": False,
         "trade_date": trade_date,
+        "session_part": part,
         "parquet_path": str(p_file),
         "manifest_path": str(m_file),
         "manifest": manifest,
@@ -271,6 +306,128 @@ def build_daily_archive(
         "turso_rows_read": 0,
         "verified": False,
     }
+
+
+def _load_service_account_info(raw_or_path: str) -> Dict[str, Any]:
+    text = str(raw_or_path or "").strip()
+    if not text:
+        raise RuntimeError("DRIVE_SERVICE_ACCOUNT_JSON is unset or empty (fail-closed).")
+    if text.startswith("{"):
+        return json.loads(text)
+    p = Path(text)
+    if not p.is_file():
+        raise RuntimeError(f"DRIVE_SERVICE_ACCOUNT_JSON path does not exist: {p}")
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _mint_drive_access_token(sa_info: Dict[str, Any]) -> str:
+    try:
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+        from google.oauth2 import service_account
+    except ImportError as exc:
+        raise RuntimeError(
+            "google-auth is required for Google Drive uploads (install via requirements-archive.txt)."
+        ) from exc
+    creds = service_account.Credentials.from_service_account_info(
+        sa_info,
+        scopes=["https://www.googleapis.com/auth/drive.file"],
+    )
+    creds.refresh(GoogleAuthRequest())
+    if not creds.token:
+        raise RuntimeError("Failed to obtain Google Drive access token from service account.")
+    return str(creds.token)
+
+
+def _encode_multipart_related(metadata: Dict[str, Any], body: bytes, content_type: str) -> Tuple[bytes, str]:
+    boundary = "tfex_archive_boundary"
+    parts = [
+        f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8"),
+        json.dumps(metadata, ensure_ascii=False).encode("utf-8"),
+        f"\r\n--{boundary}\r\nContent-Type: {content_type}\r\n\r\n".encode("utf-8"),
+        body,
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ]
+    return b"".join(parts), f"multipart/related; boundary={boundary}"
+
+
+def build_google_drive_uploader(
+    *,
+    service_account_json: Optional[str] = None,
+    folder_id: Optional[str] = None,
+    token_provider: Optional[Callable[[Dict[str, Any]], str]] = None,
+    http_post: Optional[Callable[..., Any]] = None,
+    http_get: Optional[Callable[..., Any]] = None,
+    timeout: float = 30.0,
+) -> UploaderFn:
+    """Create a fail-closed Google Drive REST v3 uploader verifying file_id, size, and sha256Checksum."""
+    raw_sa = service_account_json if service_account_json is not None else os.environ.get("DRIVE_SERVICE_ACCOUNT_JSON", "")
+    target_folder = (
+        folder_id if folder_id is not None else os.environ.get("OPTIONS_ARCHIVE_DRIVE_FOLDER_ID", "")
+    ).strip()
+
+    if not str(raw_sa or "").strip():
+        raise RuntimeError("DRIVE_SERVICE_ACCOUNT_JSON is unset; refusing Drive upload (fail-closed).")
+    if not target_folder:
+        raise RuntimeError("OPTIONS_ARCHIVE_DRIVE_FOLDER_ID is unset; refusing Drive upload (fail-closed).")
+
+    sa_info = _load_service_account_info(raw_sa)
+
+    def _upload(parquet_path: Path, manifest_path: Path, manifest: Dict[str, Any]) -> Dict[str, Any]:
+        import requests
+
+        post_fn = http_post or requests.post
+        get_fn = http_get or requests.get
+        tok = (token_provider or _mint_drive_access_token)(sa_info)
+        auth_headers = {"Authorization": f"Bearer {tok}"}
+
+        # 1. Upload Parquet file via multipart/related
+        p_bytes = parquet_path.read_bytes()
+        p_meta = {"name": parquet_path.name, "parents": [target_folder]}
+        p_body, p_ctype = _encode_multipart_related(p_meta, p_bytes, "application/octet-stream")
+        up_resp = post_fn(
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,size,sha256Checksum",
+            headers={**auth_headers, "Content-Type": p_ctype},
+            data=p_body,
+            timeout=timeout,
+        )
+        up_resp.raise_for_status()
+        up_json = up_resp.json() or {}
+        file_id = str(up_json.get("id") or "").strip()
+        if not file_id:
+            raise RuntimeError("Drive upload response missing file id for Parquet archive.")
+
+        # 2. Fetch remote metadata explicitly to verify uploaded bytes & sha256Checksum
+        meta_resp = get_fn(
+            f"https://www.googleapis.com/drive/v3/files/{file_id}?fields=id,size,sha256Checksum",
+            headers=auth_headers,
+            timeout=timeout,
+        )
+        meta_resp.raise_for_status()
+        meta_json = meta_resp.json() or {}
+        remote_size = int(meta_json.get("size") or 0)
+        remote_sha = str(meta_json.get("sha256Checksum") or "").strip().lower()
+
+        # 3. Upload sidecar manifest JSON (best-effort after Parquet metadata read)
+        m_bytes = manifest_path.read_bytes()
+        m_meta = {"name": manifest_path.name, "parents": [target_folder]}
+        m_body, m_ctype = _encode_multipart_related(m_meta, m_bytes, "application/json")
+        m_resp = post_fn(
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,size",
+            headers={**auth_headers, "Content-Type": m_ctype},
+            data=m_body,
+            timeout=timeout,
+        )
+        m_resp.raise_for_status()
+        m_file_id = str((m_resp.json() or {}).get("id") or "").strip()
+
+        return {
+            "file_id": file_id,
+            "manifest_file_id": m_file_id,
+            "size": remote_size,
+            "sha256": remote_sha,
+        }
+
+    return _upload
 
 
 def upload_and_verify_archive(
@@ -313,13 +470,14 @@ def upload_and_verify_archive(
 
 
 def load_verified_dates(manifest_dir: str | Path | None) -> Set[str]:
-    """Return set of YYYY-MM-DD dates that have a valid, verified sidecar manifest."""
+    """Return YYYY-MM-DD dates with verified full-day manifest OR both verified AM & PM parts."""
     if not manifest_dir:
         return set()
     base = Path(manifest_dir)
     if not base.is_dir():
         return set()
-    verified_dates: Set[str] = set()
+    full_verified: Set[str] = set()
+    parts_verified: Dict[str, Set[str]] = {}
     for mf in base.glob("options_snapshots_*.manifest.json"):
         try:
             data = json.loads(mf.read_text(encoding="utf-8"))
@@ -333,9 +491,15 @@ def load_verified_dates(manifest_dir: str | Path | None) -> Set[str]:
         r_sha = str(remote.get("sha256") or "").strip().lower()
         r_size = int(remote.get("size") or 0)
         file_id = str(remote.get("file_id") or "").strip()
-        if len(trade_date) == 10 and file_id and r_size > 0 and sha and r_sha == sha:
-            verified_dates.add(trade_date)
-    return verified_dates
+        if not (len(trade_date) == 10 and file_id and r_size > 0 and sha and r_sha == sha):
+            continue
+        part = str(data.get("session_part") or "").strip().upper()
+        if not part:
+            full_verified.add(trade_date)
+        elif part in ("AM", "PM"):
+            parts_verified.setdefault(trade_date, set()).add(part)
+    complete_parts = {d for d, ps in parts_verified.items() if {"AM", "PM"}.issubset(ps)}
+    return full_verified | complete_parts
 
 
 def is_date_verified_for_prune(trade_date: str, manifest_dir: str | Path | None) -> bool:

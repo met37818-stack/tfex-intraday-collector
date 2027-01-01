@@ -242,3 +242,91 @@ def test_fail_closed_retention_skips_unverified_and_deletes_only_verified(tmp_pa
     assert len(opt_calls) == 1
     assert opt_calls[0]["args"][0]["value"] == "2026-11-01 00:00:00"
     assert opt_calls[0]["args"][1]["value"] == "2026-11-02 00:00:00"
+
+
+def test_session_part_am_pm_naming_and_completeness_gate(tmp_path: Path):
+    oa.spool_options_rows(_sample_rows()[:2], spool_dir=tmp_path, session_part="AM")
+    oa.spool_options_rows(_sample_rows()[2:], spool_dir=tmp_path, session_part="PM")
+
+    am = oa.build_daily_archive("2026-11-01", spool_dir=tmp_path, session_part="AM", parquet_writer=_fake_parquet_writer)
+    pm = oa.build_daily_archive("2026-11-01", spool_dir=tmp_path, session_part="PM", parquet_writer=_fake_parquet_writer)
+    assert Path(am["parquet_path"]).name == "options_snapshots_2026-11-01_AM.parquet"
+    assert Path(pm["parquet_path"]).name == "options_snapshots_2026-11-01_PM.parquet"
+    assert Path(am["manifest_path"]).name == "options_snapshots_2026-11-01_AM.manifest.json"
+    assert Path(pm["manifest_path"]).name == "options_snapshots_2026-11-01_PM.manifest.json"
+
+    # Only AM verified -> date MUST remain unverified (fail-closed)
+    oa.upload_and_verify_archive(
+        am["parquet_path"],
+        am["manifest_path"],
+        uploader=lambda _p, _m, mf: {"file_id": "drv-am", "size": mf["size_bytes"], "sha256": mf["sha256"]},
+    )
+    assert oa.is_date_verified_for_prune("2026-11-01", tmp_path) is False
+
+    # Verify PM as well -> now both AM & PM verified -> date unlocks for prune
+    oa.upload_and_verify_archive(
+        pm["parquet_path"],
+        pm["manifest_path"],
+        uploader=lambda _p, _m, mf: {"file_id": "drv-pm", "size": mf["size_bytes"], "sha256": mf["sha256"]},
+    )
+    assert oa.is_date_verified_for_prune("2026-11-01", tmp_path) is True
+
+
+def test_google_drive_uploader_fail_closed_and_verification(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("DRIVE_SERVICE_ACCOUNT_JSON", raising=False)
+    monkeypatch.delenv("OPTIONS_ARCHIVE_DRIVE_FOLDER_ID", raising=False)
+
+    # Missing creds or folder ID must fail closed
+    try:
+        oa.build_google_drive_uploader()
+        raise AssertionError("Expected RuntimeError when DRIVE_SERVICE_ACCOUNT_JSON is unset")
+    except RuntimeError as exc:
+        assert "DRIVE_SERVICE_ACCOUNT_JSON" in str(exc)
+
+    try:
+        oa.build_google_drive_uploader(service_account_json='{"type":"service_account"}')
+        raise AssertionError("Expected RuntimeError when OPTIONS_ARCHIVE_DRIVE_FOLDER_ID is unset")
+    except RuntimeError as exc:
+        assert "OPTIONS_ARCHIVE_DRIVE_FOLDER_ID" in str(exc)
+
+    oa.spool_options_rows(_sample_rows(), spool_dir=tmp_path, session_part="AM")
+    built = oa.build_daily_archive("2026-11-01", spool_dir=tmp_path, session_part="AM", parquet_writer=_fake_parquet_writer)
+    p_path = Path(built["parquet_path"])
+    m_path = Path(built["manifest_path"])
+
+    class _FakeResp:
+        def __init__(self, data: dict):
+            self._data = data
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._data
+
+    post_calls = []
+
+    def fake_post(url, headers=None, data=None, timeout=30.0):
+        post_calls.append((url, headers, data))
+        if len(post_calls) == 1:
+            return _FakeResp({"id": "file-pq-1", "size": str(built["size_bytes"]), "sha256Checksum": built["sha256"]})
+        return _FakeResp({"id": "file-mf-1", "size": "123"})
+
+    def fake_get(url, headers=None, timeout=30.0):
+        assert "file-pq-1" in url
+        return _FakeResp({"id": "file-pq-1", "size": str(built["size_bytes"]), "sha256Checksum": built["sha256"]})
+
+    uploader = oa.build_google_drive_uploader(
+        service_account_json='{"type":"service_account","client_email":"a@b.iam.gserviceaccount.com"}',
+        folder_id="folder-123",
+        token_provider=lambda _info: "fake-bearer-token",
+        http_post=fake_post,
+        http_get=fake_get,
+    )
+    verified_mf = oa.upload_and_verify_archive(p_path, m_path, uploader)
+    assert verified_mf["verified"] is True
+    assert verified_mf["remote"]["file_id"] == "file-pq-1"
+    assert verified_mf["remote"]["manifest_file_id"] == "file-mf-1"
+    assert len(post_calls) == 2
+    assert post_calls[0][1]["Authorization"] == "Bearer fake-bearer-token"
+

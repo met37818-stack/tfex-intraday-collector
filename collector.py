@@ -31,7 +31,13 @@ import settrade_v2.logger as st_logger
 from settrade_v2 import Investor, config
 from settrade_v2.context import RateLimit
 from settrade_v2.errors import SettradeError
-from options_archive import build_daily_archive, load_verified_dates, spool_options_rows
+from options_archive import (
+    build_daily_archive,
+    build_google_drive_uploader,
+    load_verified_dates,
+    spool_options_rows,
+    upload_and_verify_archive,
+)
 
 # ==============================================================================
 # Logging Configuration
@@ -2569,7 +2575,11 @@ def collect_and_save_snapshot(
         execute_turso_pipeline(turso_pipeline_url, turso_token, payload)
     if options_snapshots and os.environ.get("OPTIONS_ARCHIVE_DIR"):
         try:
-            spool_options_rows(options_snapshots, spool_dir=os.environ.get("OPTIONS_ARCHIVE_DIR"))
+            spool_options_rows(
+                options_snapshots,
+                spool_dir=os.environ.get("OPTIONS_ARCHIVE_DIR"),
+                session_part=os.environ.get("OPTIONS_ARCHIVE_SESSION_PART") or None,
+            )
         except Exception as exc:
             logger.warning(f"[ARCHIVE] Local spool append failed (tick flush): {exc}")
 
@@ -3503,7 +3513,19 @@ def main() -> None:
         "--spool-dir",
         type=str,
         default="",
-        help="Local spool directory containing options_snapshots_YYYY-MM-DD.jsonl (defaults to OPTIONS_ARCHIVE_DIR or archive_spool)."
+        help="Local spool directory containing options_snapshots_YYYY-MM-DD[_AM|_PM].jsonl (defaults to OPTIONS_ARCHIVE_DIR or archive_spool)."
+    )
+    parser.add_argument(
+        "--session-part",
+        type=str,
+        default="",
+        choices=["", "AM", "PM", "am", "pm"],
+        help="Optional session-part suffix (_AM or _PM) for ephemeral runners."
+    )
+    parser.add_argument(
+        "--upload",
+        action="store_true",
+        help="With --archive-only, upload Parquet + manifest to Google Drive and verify remote checksum (requires DRIVE_SERVICE_ACCOUNT_JSON & OPTIONS_ARCHIVE_DRIVE_FOLDER_ID)."
     )
     args = parser.parse_args()
 
@@ -3526,12 +3548,24 @@ def main() -> None:
         import json as _json
         target_date = args.archive_date.strip() or datetime.now(BANGKOK_TZ).strftime("%Y-%m-%d")
         eff_spool = args.spool_dir.strip() or None
+        eff_part = args.session_part.strip().upper() or os.environ.get("OPTIONS_ARCHIVE_SESSION_PART", "").strip().upper() or None
         report = build_daily_archive(
             target_date,
             spool_dir=eff_spool,
+            session_part=eff_part,
             dry_run=args.dry_run,
             now_bkk=datetime.now(BANGKOK_TZ),
         )
+        should_upload = (
+            not args.dry_run
+            and report.get("status") == "built"
+            and (args.upload or bool(os.environ.get("OPTIONS_ARCHIVE_DRIVE_FOLDER_ID", "").strip()))
+        )
+        if should_upload:
+            uploader = build_google_drive_uploader()
+            manifest = upload_and_verify_archive(report["parquet_path"], report["manifest_path"], uploader)
+            report["manifest"] = manifest
+            report["verified"] = bool(manifest.get("verified"))
         print(_json.dumps(report, indent=2, ensure_ascii=False))
         sys.exit(0)
 
